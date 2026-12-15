@@ -6,7 +6,7 @@ if {$::singledb} {
     set ::dbnum 9
 }
 
-start_server {tags {"cli"}} {
+start_server {tags {"cli logreqres:skip"}} {
     proc open_cli {{opts ""} {infile ""}} {
         if { $opts == "" } {
             set opts "-n $::dbnum"
@@ -65,6 +65,7 @@ start_server {tags {"cli"}} {
 
     proc run_command {fd cmd} {
         write_cli $fd $cmd
+        after 50
         set _ [format_output [read_cli $fd]]
     }
 
@@ -183,12 +184,7 @@ start_server {tags {"cli"}} {
         assert_equal "\"bar\"" [r get key]
         assert_equal "OK" [run_command $fd "set key \"\tbar\t\""]
         assert_equal "\tbar\t" [r get key]
-
-        # invalid quotation
-        assert_equal "Invalid argument(s)" [run_command $fd "get \"\"key"]
-        assert_equal "Invalid argument(s)" [run_command $fd "get \"key\"x"]
-
-        # quotes after the argument are weird, but should be allowed
+        assert_equal "\"\\tbar\\t\"" [run_command $fd "get \"\"k'e'\"y\""]
         assert_equal "OK" [run_command $fd "set key\"\" bar"]
         assert_equal "bar" [r get key]
     }
@@ -313,11 +309,10 @@ start_server {tags {"cli"}} {
     }
 
     test_tty_cli "Escape character in JSON mode" {
-        # reverse solidus
-        r hset solidus \/ \/
-        assert_equal \/ \/ [run_cli hgetall solidus]
-        set escaped_reverse_solidus \"\\"
-        assert_equal $escaped_reverse_solidus $escaped_reverse_solidus [run_cli --json hgetall \/]
+        # backslash and double quote
+        r hset escapes "\\" "\""
+        assert_equal "1) \"\\\\\"\n2) \"\\\"\"" [run_cli hgetall escapes]
+        assert_equal {{"\\":"\""}} [run_cli --json hgetall escapes]
         # non printable (0xF0 in ISO-8859-1, not UTF-8(0xC3 0xB0))
         set eth "\u00f0\u0065"
         r hset eth test $eth
@@ -356,6 +351,52 @@ start_server {tags {"cli"}} {
         r rpush list foo
         r rpush list bar
         assert_equal "foo\nbar" [run_cli lrange list 0 -1]
+    }
+
+    test "Non-interactive non-TTY CLI: RESP3 attribute is skipped" {
+        set reply "Some real reply following the attribute"
+        assert_equal $reply [run_cli -3 debug protocol attrib]
+        assert_equal "\"$reply\"" [run_cli -3 --csv debug protocol attrib]
+        assert_equal "\"$reply\"" [run_cli -3 --json debug protocol attrib]
+    } {} {needs:debug}
+
+    test_nontty_cli "--eval should not crash valkey-cli" {
+        set scriptfile [write_tmpfile "return { 1 }"]
+        assert_equal "1" [run_cli --eval $scriptfile]
+        file delete $scriptfile
+    }
+
+    test_nontty_cli "VALKEYCLI_USER environment variable" {
+        r ACL setuser clienv on >mypass ~* +@all
+        set ::env(VALKEYCLI_USER) clienv
+        # Username comes from the env var; only -a is passed on the command line.
+        assert_equal "OK" [run_cli -a mypass --no-auth-warning set envkey envval]
+        assert_equal "envval" [r get envkey]
+
+        # A --user flag on the command line overrides VALKEYCLI_USER.
+        set ::env(VALKEYCLI_USER) nonexistent
+        assert_equal "OK" [run_cli --user clienv -a mypass --no-auth-warning set envkey2 envval2]
+        assert_equal "envval2" [r get envkey2]
+
+        unset ::env(VALKEYCLI_USER)
+        r ACL deluser clienv
+    }
+
+    test_nontty_cli "VALKEYCLI_AUTH does not trigger the command line password warning" {
+        r ACL setuser clienv on >mypass ~* +@all
+        set warning "Warning: Using a password with '-a' or '-u' option on the command line interface may not be safe."
+        set cmd [valkeycli [srv host] [srv port] [list -n $::dbnum --user clienv]]
+
+        assert_equal "OK" [exec env VALKEYCLI_AUTH=mypass {*}$cmd set envkey envval 2>@1]
+
+        # -a on the command line still warns and overrides VALKEYCLI_AUTH.
+        assert_equal "$warning\nOK" [exec env VALKEYCLI_AUTH=wrongpass {*}$cmd -a mypass set envkey envval 2>@1]
+
+        # So does a password in a -u URI.
+        set uri [valkeycliuri "redis://clienv:mypass@" [srv host] [srv port] [list -n $::dbnum]]
+        assert_equal "$warning\nOK" [exec env VALKEYCLI_AUTH=wrongpass {*}$uri set envkey envval 2>@1]
+
+        r ACL deluser clienv
     }
 
 if {!$::tls} { ;# fake_redis_node doesn't support TLS
@@ -498,10 +539,10 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_equal 1000 [llength [split [run_cli --scan]]]
 
         # pattern
-        assert_equal {key:2} [run_cli --scan --pattern "*:2"]
+        assert_equal {key:2} [split [run_cli --scan --pattern "*:2"]]
 
         # pattern matching with a quoted string
-        assert_equal {key:2} [run_cli --scan --quoted-pattern {"*:\x32"}]
+        assert_equal {key:2} [split [run_cli --scan --quoted-pattern {"*:\x32"}]]
     }
 
     proc test_valkey_cli_repl {} {
@@ -579,6 +620,10 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_error "*tag not match*" {run_cli_with_input_pipe X "echo foo" set key wrong_tag}
     }
 
+    test "Option --hotkeys-count rejects a negative count" {
+        assert_error "*Invalid hotkeys count*" {run_cli --hotkeys-count -1}
+    }
+
     test "DUMP RESTORE with -x option" {
         set cmdline [valkeycli [srv host] [srv port]]
 
@@ -607,6 +652,257 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
         assert_equal "a\n1\nb\n2\nc\n3" [exec {*}$cmdline ZRANGE new_zset 0 -1 WITHSCORES]
     }
 
+    test "valkey-cli pubsub mode with single standard channel subscription" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+        
+        write_cli $fd "SUBSCRIBE ch1"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "UNSUBSCRIBE ch1"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode with multiple standard channel subscriptions" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        write_cli $fd "SUBSCRIBE ch1 ch2 ch3"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "UNSUBSCRIBE"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode with single shard channel subscription" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        write_cli $fd "SSUBSCRIBE schannel1"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "SUNSUBSCRIBE schannel1"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode with multiple shard channel subscriptions" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        write_cli $fd "SSUBSCRIBE {schannel}1 {schannel}2 {schannel}3"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "SUNSUBSCRIBE"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode with single pattern channel subscription" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        write_cli $fd "PSUBSCRIBE pattern1*"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "PUNSUBSCRIBE pattern1*"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode with multiple pattern channel subscriptions" {
+        set fd [open_cli]
+
+        write_cli $fd "PSUBSCRIBE pattern1* pattern2* pattern3*"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "PUNSUBSCRIBE"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode when subscribing to the same channel" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        write_cli $fd "SUBSCRIBE ch1 ch1"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "UNSUBSCRIBE"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+        
+        close_cli $fd
+    }
+
+    test "valkey-cli pubsub mode with multiple subscription types" {
+        set fd [open_cli]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+    
+        write_cli $fd "SUBSCRIBE ch1 ch2 ch3"
+        set response [read_cli $fd]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "PSUBSCRIBE pattern*"
+        set response [read_cli $fd]
+        set lines [split $response "\n"]
+        assert_equal "psubscribe" [lindex $lines 0]
+        assert_equal "pattern*" [lindex $lines 1]
+        assert_equal "4" [lindex $lines 2]
+
+        write_cli $fd "SSUBSCRIBE schannel"
+        set response [read_cli $fd]
+        set lines [split $response "\n"]
+        assert_equal "ssubscribe" [lindex $lines 0]
+        assert_equal "schannel" [lindex $lines 1]
+        assert_equal "1" [lindex $lines 2]
+
+        write_cli $fd "PUNSUBSCRIBE pattern*"
+        set response [read_cli $fd]
+        set lines [split $response "\n"]
+        assert_equal "punsubscribe" [lindex $lines 0]
+        assert_equal "pattern*" [lindex $lines 1]
+        assert_equal "3" [lindex $lines 2]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "SUNSUBSCRIBE schannel"
+        set response [read_cli $fd]
+        set lines [split $response "\n"]
+        assert_equal "sunsubscribe" [lindex $lines 0]
+        assert_equal "schannel" [lindex $lines 1]
+        assert_equal "0" [lindex $lines 2]
+
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "1" $pubsub_status
+
+        write_cli $fd "UNSUBSCRIBE"
+        set response [read_cli $fd]
+
+        # Verify pubsub mode is no longer active
+        write_cli $fd ":get pubsub"
+        set pubsub_status [string trim [read_cli $fd]]
+        assert_equal "0" $pubsub_status
+
+        close_cli $fd
+    }
+
+    test "valkey-cli make sure selected db survives connection drops" {    
+        set fd [open_cli]
+        test_defer [list close_cli $fd]
+                
+        # Select the database        
+        assert_equal "OK" [run_command $fd "select $::dbnum"]
+
+        # Kill all normal clients, to disconnect valkey-cli client
+        r client kill type normal
+        after 10
+
+        # Trigger reconnect
+        write_cli $fd "ping"
+
+        assert_equal "OK" [run_command $fd "set x 1"]        
+        assert_equal "OK" [r select $::dbnum]        
+        assert_equal "1" [r get x]
+        
+        set client_info [run_command $fd "client info"]
+
+        regexp {db=(\d+)} $client_info _ actual_db        
+
+        # Validate that the selected DB matches the reported DB
+        assert_equal $::dbnum $actual_db
+    }
+
     test "Valid Connection Scheme: redis://" {
         set cmdline [valkeycliuri "redis://" [srv host] [srv port]]
         assert_equal {PONG} [exec {*}$cmdline PING]
@@ -627,5 +923,20 @@ if {!$::tls} { ;# fake_redis_node doesn't support TLS
             set cmdline [valkeycliuri "valkeys://" [srv host] [srv port]]
             assert_equal {PONG} [exec {*}$cmdline PING]
         }
+    }
+
+    test "valkey-cli command table hint will not leak memory when COMMAND fails due to auth" {
+        # Enable auth of server.
+        set fd [open_cli]
+        assert_equal "OK" [run_command $fd "CONFIG SET requirepass 12345"]
+
+        # Using another client to send a command (non-AUTH command), then closing the client.
+        set fd2 [open_cli]
+        assert_match "NOAUTH*" [run_command $fd2 "PING"]
+        close_cli $fd2
+
+        # Disable auth of server.
+        assert_equal "OK" [run_command $fd "CONFIG SET requirepass \"\""]
+        close_cli $fd
     }
 }

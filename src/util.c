@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2012, Salvatore Sanfilippo <antirez at gmail dot com>
+ * Copyright (c) 2009-2012, Redis Ltd.
  * Copyright (c) 2012, Twitter, Inc.
  * All rights reserved.
  *
@@ -50,8 +50,18 @@
 #include "util.h"
 #include "sha256.h"
 #include "config.h"
+#include "zmalloc.h"
+#include "serverassert.h"
+#include "valkey_strtod.h"
+#include "monotonic.h"
 
-#define UNUSED(x) ((void)(x))
+#ifdef HAVE_OPENSSL_PROVIDERS
+#include <openssl/rand.h>
+#endif
+
+#if HAVE_X86_SIMD
+#include <immintrin.h>
+#endif
 
 /* Glob-style pattern matching. */
 static int stringmatchlen_impl(const char *pattern,
@@ -59,7 +69,11 @@ static int stringmatchlen_impl(const char *pattern,
                                const char *string,
                                int stringLen,
                                int nocase,
-                               int *skipLongerMatches) {
+                               int *skipLongerMatches,
+                               int nesting) {
+    /* Protection against abusive patterns. */
+    if (nesting > 1000) return 0;
+
     while (patternLen && stringLen) {
         switch (pattern[0]) {
         case '*':
@@ -69,7 +83,8 @@ static int stringmatchlen_impl(const char *pattern,
             }
             if (patternLen == 1) return 1; /* match */
             while (stringLen) {
-                if (stringmatchlen_impl(pattern + 1, patternLen - 1, string, stringLen, nocase, skipLongerMatches))
+                if (stringmatchlen_impl(pattern + 1, patternLen - 1, string, stringLen, nocase, skipLongerMatches,
+                                        nesting + 1))
                     return 1;                     /* match */
                 if (*skipLongerMatches) return 0; /* no match */
                 string++;
@@ -97,22 +112,22 @@ static int stringmatchlen_impl(const char *pattern,
 
             pattern++;
             patternLen--;
-            not_op = pattern[0] == '^';
+            not_op = patternLen && pattern[0] == '^';
             if (not_op) {
                 pattern++;
                 patternLen--;
             }
             match = 0;
             while (1) {
-                if (pattern[0] == '\\' && patternLen >= 2) {
+                if (patternLen >= 2 && pattern[0] == '\\') {
                     pattern++;
                     patternLen--;
                     if (pattern[0] == string[0]) match = 1;
-                } else if (pattern[0] == ']') {
-                    break;
                 } else if (patternLen == 0) {
                     pattern--;
                     patternLen++;
+                    break;
+                } else if (pattern[0] == ']') {
                     break;
                 } else if (patternLen >= 3 && pattern[1] == '-') {
                     int start = pattern[0];
@@ -166,7 +181,7 @@ static int stringmatchlen_impl(const char *pattern,
         pattern++;
         patternLen--;
         if (stringLen == 0) {
-            while (*pattern == '*') {
+            while (patternLen && *pattern == '*') {
                 pattern++;
                 patternLen--;
             }
@@ -179,11 +194,25 @@ static int stringmatchlen_impl(const char *pattern,
 
 int stringmatchlen(const char *pattern, int patternLen, const char *string, int stringLen, int nocase) {
     int skipLongerMatches = 0;
-    return stringmatchlen_impl(pattern, patternLen, string, stringLen, nocase, &skipLongerMatches);
+    return stringmatchlen_impl(pattern, patternLen, string, stringLen, nocase, &skipLongerMatches, 0);
 }
 
 int stringmatch(const char *pattern, const char *string, int nocase) {
     return stringmatchlen(pattern, strlen(pattern), string, strlen(string), nocase);
+}
+
+int prefixmatchlen(const char *pattern, int patternLen, const char *string, int stringLen, int nocase) {
+    if (patternLen == 1 && pattern[0] == '*') {
+        /* Minor optimization: fast path: avoid calling "stringmatchlen" if the input pattern is exactly "*":
+         * We always return 1 in this case. */
+        return 1;
+    } else if (patternLen > 0 && pattern[patternLen - 1] != '*') {
+        /* Reject the pattern if it doesn't end with '*' */
+        return 0;
+    } else {
+        /* Call existing string match algorithm */
+        return stringmatchlen(pattern, patternLen, string, stringLen, nocase);
+    }
 }
 
 /* Fuzz stringmatchlen() trying to crash it with bad input. */
@@ -207,7 +236,7 @@ int stringmatchlen_fuzz_test(void) {
  * bytes, so for instance memtoull("1Gb") will return 1073741824 that is
  * (1024*1024*1024).
  *
- * On parsing error, if *err is not NULL, it's set to 1, otherwise it's
+ * On parsing error, if *err is not NULL, it's set to 1; otherwise, it's
  * set to 0. On error the function return value is 0, regardless of the
  * fact 'err' is NULL or not. */
 unsigned long long memtoull(const char *p, int *err) {
@@ -258,7 +287,7 @@ unsigned long long memtoull(const char *p, int *err) {
     char *endptr;
     errno = 0;
     val = strtoull(buf, &endptr, 10);
-    if ((val == 0 && errno == EINVAL) || *endptr != '\0') {
+    if ((errno == ERANGE) || (val == 0 && errno == EINVAL) || *endptr != '\0') {
         if (err) *err = 1;
         return 0;
     }
@@ -386,8 +415,7 @@ int ull2string(char *dst, size_t dstlen, unsigned long long value) {
     while (value >= 100) {
         int const i = (value % 100) * 2;
         value /= 100;
-        dst[next] = digits[i + 1];
-        dst[next - 1] = digits[i];
+        memcpy(dst + next - 1, digits + i, 2);
         next -= 2;
     }
 
@@ -396,8 +424,7 @@ int ull2string(char *dst, size_t dstlen, unsigned long long value) {
         dst[next] = '0' + (uint32_t)value;
     } else {
         int i = (uint32_t)value * 2;
-        dst[next] = digits[i + 1];
-        dst[next - 1] = digits[i];
+        memcpy(dst + next - 1, digits + i, 2);
     }
     return length;
 err:
@@ -405,6 +432,133 @@ err:
     if (dstlen > 0) dst[0] = '\0';
     return 0;
 }
+
+#if HAVE_X86_SIMD
+
+#define MULTIPLIER_10E8 100000000
+#define MULTIPLIER_10E16 10000000000000000ULL
+
+/**
+ * Convert a string into a signed 64-bit integer using AVX-512 instructions.
+ *
+ * This function parses a string of digits and converts it into a signed
+ * 64-bit integer. It leverages AVX-512 SIMD instructions for optimized
+ * processing and performs strict validation to ensure the input string
+ * represents a valid signed integer.
+ *
+ * Notes:
+ * - The input string must not contain leading zeros unless it is "0".
+ * - The function checks for overflow and returns 0 if the result exceeds
+ *   the maximum value of LLONG_MAX.
+ * - This function requires AVX-512 support and will only be compiled if
+ *   `HAVE_X86_SIMD` is defined.
+ *
+ * Example:
+ * Input: s = "1234567890", slen = 10
+ * Steps:
+ * 1. Load the string into SIMD registers and subtract '0' from each character
+ *    to convert ASCII digits to integers.
+ *    Format (32 bytes, 8 bits each):
+ *      0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 2 3 4 5 6 7 8 9 0
+ * 2. Validate that all characters are digits (0-9).
+ * 3. Multiply by 10 and horizontally add adjacent pairs of intermediate values.
+ *    Format (16 bytes, 8 bits each):
+ *      00 00 00 00 00 00 00 00 00 00 00 12 34 56 78 90
+ * 4. Multiply by 100 and horizontally add adjacent pairs of intermediate values.
+ *    Format (8 bytes, 16 bits each):
+ *      0000 0000 0000 0000 0000 0012 3456 7890
+ * 5. Multiply by 10000 and horizontally add adjacent pairs of intermediate values.
+ *    Format (4 bytes, 32 bits each):
+ *      00000000 00000000 00000012 34567890
+ * 6. Extract the final value.
+ * Output: *value = 1234567890
+ */
+ATTRIBUTE_TARGET_AVX512
+static int string2llAVX512(const char *s, size_t slen, long long *value) {
+    const char *p = s;
+    unsigned long plen = 0;
+    int negative = 0;
+
+    /* Abort if length indicates this cannot possibly be an int */
+    if (slen == 0 || slen >= LONG_STR_SIZE) return 0;
+
+    /* Special case: first and only digit is 0. Also handle single-digit 1-9 here. */
+    if (slen == 1 && p[0] >= '0' && p[0] <= '9') {
+        if (value != NULL) *value = p[0] - '0';
+        return 1;
+    }
+
+    if (p[0] == '-') {
+        negative = 1;
+        p++;
+        plen++;
+
+        /* Abort on only a negative sign. */
+        if (plen == slen) return 0;
+    }
+
+    /* If first digit is 0, the string should just be 0. */
+    if (unlikely(p[0] == '0')) {
+        return 0;
+    }
+
+    const __m256i ascii0 = _mm256_set1_epi8('0');
+    const __m256i nine = _mm256_set1_epi8(9);
+    uint32_t mask = (uint32_t)(0xFFFFFFFF << (32 - slen + plen));
+    __m256i input = _mm256_maskz_loadu_epi8(mask, s + slen - 32);
+    /* Load the string into SIMD registers and subtract '0' to convert ASCII to integers */
+    __m256i ascii_digits = _mm256_maskz_sub_epi8(mask, input, ascii0);
+    /* Validate that all characters are digits (0-9) */
+    uint32_t nondigits = _mm256_mask_cmpgt_epu8_mask(mask, ascii_digits, nine);
+    if (nondigits) {
+        return 0;
+    }
+
+    const __m256i mul_1_10 = _mm256_set_epi8(1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10, 1, 10);
+    /* Multiply by 10 and horizontally add adjacent pairs of intermediate values. */
+    __m256i multiplied_by_10 = _mm256_maddubs_epi16(ascii_digits, mul_1_10);
+    __m128i reduced_to_16bit = _mm256_cvtepi16_epi8(multiplied_by_10);
+
+    const __m128i mul_1_100 = _mm_set_epi8(1, 100, 1, 100, 1, 100, 1, 100, 1, 100, 1, 100, 1, 100, 1, 100);
+    /* Multiply by 100 and horizontally add adjacent pairs of intermediate values. */
+    __m128i multiplied_by_100 = _mm_maddubs_epi16(reduced_to_16bit, mul_1_100);
+
+    const __m128i mul_1_10000 = _mm_set_epi16(1, 10000, 1, 10000, 1, 10000, 1, 10000);
+    /* Multiply by 10000 and horizontally add adjacent pairs of intermediate values. */
+    __m128i multiplied_by_10000 = _mm_madd_epi16(multiplied_by_100, mul_1_10000);
+    uint64_t low = (uint64_t)_mm_extract_epi32(multiplied_by_10000, 3);
+    if ((mask & 0xFFFFFF) == 0) {
+        if (value != NULL) *value = negative ? -low : low;
+        return 1;
+    }
+
+    uint64_t middle = (uint64_t)_mm_extract_epi32(multiplied_by_10000, 2);
+    uint64_t middle_low = low + MULTIPLIER_10E8 * middle;
+    if ((mask & 0xFFFF) == 0) {
+        if (value != NULL) *value = negative ? -middle_low : middle_low;
+        return 1;
+    }
+
+    uint64_t high = (uint64_t)_mm_extract_epi32(multiplied_by_10000, 1);
+    uint64_t result = middle_low + MULTIPLIER_10E16 * high;
+    /* ULONG_MAX = 18446744073709551615 */
+    if (high > 1844 || result < middle_low) { /* Overflow. */
+        return 0;
+    }
+    /* Convert to negative if needed, and do the final overflow check when
+     * converting from unsigned long long to long long. */
+    if (negative) {
+        if (result > ((unsigned long long)(-(LLONG_MIN + 1)) + 1)) /* Overflow. */
+            return 0;
+        if (value != NULL) *value = -result;
+    } else {
+        if (result > LLONG_MAX) /* Overflow. */
+            return 0;
+        if (value != NULL) *value = result;
+    }
+    return 1;
+}
+#endif
 
 /* Convert a string into a long long. Returns 1 if the string could be parsed
  * into a (non-overflowing) long long, 0 otherwise. The value will be set to
@@ -418,7 +572,7 @@ err:
  * Because of its strictness, it is safe to use this function to check if
  * you can convert a string into a long long, and obtain back the string
  * from the number without any loss in the string representation. */
-int string2ll(const char *s, size_t slen, long long *value) {
+static int string2llScalar(const char *s, size_t slen, long long *value) {
     const char *p = s;
     size_t plen = 0;
     int negative = 0;
@@ -427,9 +581,9 @@ int string2ll(const char *s, size_t slen, long long *value) {
     /* A string of zero length or excessive length is not a valid number. */
     if (plen == slen || slen >= LONG_STR_SIZE) return 0;
 
-    /* Special case: first and only digit is 0. */
-    if (slen == 1 && p[0] == '0') {
-        if (value != NULL) *value = 0;
+    /* Special case: first and only digit is 0. Also handle single-digit 1-9 here. */
+    if (slen == 1 && p[0] >= '0' && p[0] <= '9') {
+        if (value != NULL) *value = p[0] - '0';
         return 1;
     }
 
@@ -444,7 +598,7 @@ int string2ll(const char *s, size_t slen, long long *value) {
         if (plen == slen) return 0;
     }
 
-    /* First digit should be 1-9, otherwise the string should just be 0. */
+    /* First digit should be 1-9; otherwise, the string should just be 0. */
     if (p[0] >= '1' && p[0] <= '9') {
         v = p[0] - '0';
         p++;
@@ -484,23 +638,59 @@ int string2ll(const char *s, size_t slen, long long *value) {
     return 1;
 }
 
+#if HAVE_IFUNC && HAVE_X86_SIMD
+VALKEY_NO_SANITIZE("address")
+VALKEY_NO_SANITIZE("thread")
+__attribute__((used)) static int (*string2ll_resolver(void))(const char *, size_t, long long *) {
+    /* Ifunc resolvers run before ASan initialization and before CPU detection
+     * is initialized, so disable ASan and init CPU detection here. */
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512bw"))
+        return string2llAVX512;
+    return string2llScalar;
+}
+
+int string2ll(const char *s, size_t slen, long long *value)
+    __attribute__((ifunc("string2ll_resolver")));
+#else
+int string2ll(const char *s, size_t slen, long long *value) {
+#if HAVE_X86_SIMD
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512bw"))
+        return string2llAVX512(s, slen, value);
+#endif
+    return string2llScalar(s, slen, value);
+}
+#endif /* HAVE_IFUNC && HAVE_X86_SIMD */
+
 /* Helper function to convert a string to an unsigned long long value.
  * The function attempts to use the faster string2ll() function inside
  * Valkey: if it fails, strtoull() is used instead. The function returns
  * 1 if the conversion happened successfully or 0 if the number is
  * invalid or out of range. */
-int string2ull(const char *s, unsigned long long *value) {
+int string2ull(const char *s, size_t slen, unsigned long long *value) {
     long long ll;
-    if (string2ll(s, strlen(s), &ll)) {
+    if (string2ll(s, slen, &ll)) {
         if (ll < 0) return 0; /* Negative values are out of range. */
         *value = ll;
         return 1;
     }
+    /* strtoull() negates the result when the number has a leading '-'
+     * (after optional whitespace), so a negative value below LLONG_MIN
+     * would wrap to a large positive one. Reject it here. */
+    size_t i = 0;
+    while (i < slen && isspace((unsigned char)s[i])) i++;
+    if (i < slen && s[i] == '-') return 0;
     errno = 0;
     char *endptr = NULL;
     *value = strtoull(s, &endptr, 10);
-    if (errno == EINVAL || errno == ERANGE || !(*s != '\0' && *endptr == '\0')) return 0; /* strtoull() failed. */
-    return 1;                                                                             /* Conversion done! */
+    /* Require strtoull() to consume exactly slen bytes, so that the result
+     * does not depend on bytes after an embedded NUL. */
+    if (errno == EINVAL || errno == ERANGE || slen == 0 || endptr != s + slen) return 0; /* strtoull() failed. */
+    return 1;                                                                            /* Conversion done! */
 }
 
 /* Convert a string into a long. Returns 1 if the string could be parsed into a
@@ -530,20 +720,20 @@ static int base_16_char_type(char c) {
     return -1;
 }
 
-/** This is an async-signal safe version of string2l to convert unsigned long to string.
+/** This is an async-signal-safe function to convert a hexadecimal string to an unsigned long long.
  * The function translates @param src until it reaches a value that is not 0-9, a-f or A-F, or @param we read slen
- * characters. On successes writes the result to @param result_output and returns 1. if the string represents an
- * overflow value, return -1. */
-int string2ul_base16_async_signal_safe(const char *src, size_t slen, unsigned long *result_output) {
+ * characters. On success, it writes the result to @param result_output and returns 1. If the string represents an
+ * overflow value, it returns -1. */
+int string2ull_base16_async_signal_safe(const char *src, size_t slen, unsigned long long *result_output) {
     static char ascii_to_dec[] = {'0', 'a' - 10, 'A' - 10};
 
     int char_type = 0;
     size_t curr_char_idx = 0;
-    unsigned long result = 0;
+    unsigned long long result = 0;
     int base = 16;
-    while ((-1 != (char_type = base_16_char_type(src[curr_char_idx]))) && curr_char_idx < slen) {
-        unsigned long curr_val = src[curr_char_idx] - ascii_to_dec[char_type];
-        if ((result > ULONG_MAX / base) || (result > (ULONG_MAX - curr_val) / base)) /* Overflow. */
+    while (curr_char_idx < slen && (-1 != (char_type = base_16_char_type(src[curr_char_idx])))) {
+        unsigned long long curr_val = src[curr_char_idx] - ascii_to_dec[char_type];
+        if ((result > ULLONG_MAX / base) || (result > (ULLONG_MAX - curr_val) / base)) /* Overflow. */
             return -1;
         result = result * base + curr_val;
         ++curr_char_idx;
@@ -590,10 +780,12 @@ int string2ld(const char *s, size_t slen, long double *dp) {
 int string2d(const char *s, size_t slen, double *dp) {
     errno = 0;
     char *eptr;
-    *dp = strtod(s, &eptr);
+    *dp = valkey_strtod_n(s, slen, &eptr);
     if (slen == 0 || isspace(((const char *)s)[0]) || (size_t)(eptr - (char *)s) != slen ||
-        (errno == ERANGE && (*dp == HUGE_VAL || *dp == -HUGE_VAL || fpclassify(*dp) == FP_ZERO)) || isnan(*dp))
+        (errno == ERANGE && (*dp == HUGE_VAL || *dp == -HUGE_VAL || fpclassify(*dp) == FP_ZERO)) || isnan(*dp) || errno == EINVAL) {
+        errno = 0;
         return 0;
+    }
     return 1;
 }
 
@@ -686,7 +878,7 @@ int d2string(char *buf, size_t len, double value) {
  */
 int fixedpoint_d2string(char *dst, size_t dstlen, double dvalue, int fractional_digits) {
     if (fractional_digits < 1 || fractional_digits > 17) goto err;
-    /* min size of 2 ( due to 0. ) + n fractional_digitits + \0 */
+    /* min size of 2 ( due to 0. ) + n fractional_digits + \0 */
     if ((int)dstlen < (fractional_digits + 3)) goto err;
     if (dvalue == 0) {
         dst[0] = '0';
@@ -872,6 +1064,20 @@ err:
     return 0;
 }
 
+/* Populate the provided seed array by hashing the provided string with SHA256
+ * and copying the first outlen bytes of the digest into the seed buffer. */
+void getHashSeedFromString(unsigned char *seed_array, size_t outlen, const char *value, size_t value_len) {
+    SHA256_CTX ctx;
+    unsigned char digest[SHA256_BLOCK_SIZE];
+
+    sha256_init(&ctx);
+    sha256_update(&ctx, (const BYTE *)value, value_len);
+    sha256_final(&ctx, digest);
+
+    if (outlen > SHA256_BLOCK_SIZE) outlen = SHA256_BLOCK_SIZE;
+    memcpy(seed_array, digest, outlen);
+}
+
 /* Parses a version string on the form "major.minor.patch" and returns an
  * integer on the form 0xMMmmpp. Returns -1 on parse error. */
 int version2num(const char *version) {
@@ -895,36 +1101,72 @@ int version2num(const char *version) {
     return v;
 }
 
+/* Global state. */
+static int seed_initialized = 0;
+static unsigned char seed[64]; /* 512 bit internal block size. */
+
+static void initializeRandomSeed(void) {
+    assert(seed_initialized == 0);
+    /* Initialize a seed and use SHA1 in counter mode, where we hash
+     * the same seed with a progressive counter. For the goals of this
+     * function we just need non-colliding strings, there are no
+     * cryptographic security needs. */
+    FILE *fp = fopen("/dev/urandom", "r");
+    if (fp == NULL || fread(seed, sizeof(seed), 1, fp) != 1) {
+        /* Revert to a weaker seed, and in this case reseed again
+         * at every call.*/
+        for (unsigned int j = 0; j < sizeof(seed); j++) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            pid_t pid = getpid();
+            seed[j] = tv.tv_sec ^ tv.tv_usec ^ pid ^ (long)fp;
+        }
+    } else {
+        seed_initialized = 1;
+    }
+    if (fp) fclose(fp);
+}
+
+/* This function receives a string with 64 bytes encoded as 128 hexadecimal
+ * digits, and sets the 64 byte random seed. */
+void setRandomSeedCString(char *seed_str, size_t len) {
+    assert(len == sizeof(seed) * 2);
+    for (size_t i = 0; i < sizeof(seed); i++) {
+        sscanf(seed_str + (i * 2), "%02hhX", &seed[i]);
+    }
+    seed_initialized = 1;
+}
+
+/* This function populates a char buffer with 129 bytes with the 64 bytes
+ * random seed encoded as 128 hexadecimal digits and a null terminator. */
+void getRandomSeedCString(char *buff, size_t len) {
+    assert(len == (sizeof(seed) * 2 + 1));
+
+    if (!seed_initialized) {
+        initializeRandomSeed();
+    }
+
+    for (size_t i = 0; i < sizeof(seed); i++) {
+        snprintf(buff + (i * 2), 3, "%02hhX", seed[i]);
+    }
+    buff[sizeof(seed) * 2] = '\0';
+}
+
 /* Get random bytes, attempts to get an initial seed from /dev/urandom and
  * the uses a one way hash function in counter mode to generate a random
  * stream. However if /dev/urandom is not available, a weaker seed is used.
  *
- * This function is not thread safe, since the state is global. */
+ * This function is not thread safe, since the state is global.
+ *
+ * This is the non-secret entry point: run ids, replication ids, cluster node
+ * names and shard ids, the RDB EOF mark, migrate slot job names, the sentinel
+ * id, and ValkeyModule_GetRandomBytes(). Secret material uses
+ * getSecureRandomBytes() below. */
 void getRandomBytes(unsigned char *p, size_t len) {
-    /* Global state. */
-    static int seed_initialized = 0;
-    static unsigned char seed[64]; /* 512 bit internal block size. */
-    static uint64_t counter = 0;   /* The counter we hash with the seed. */
+    static uint64_t counter = 0; /* The counter we hash with the seed. */
 
     if (!seed_initialized) {
-        /* Initialize a seed and use SHA1 in counter mode, where we hash
-         * the same seed with a progressive counter. For the goals of this
-         * function we just need non-colliding strings, there are no
-         * cryptographic security needs. */
-        FILE *fp = fopen("/dev/urandom", "r");
-        if (fp == NULL || fread(seed, sizeof(seed), 1, fp) != 1) {
-            /* Revert to a weaker seed, and in this case reseed again
-             * at every call.*/
-            for (unsigned int j = 0; j < sizeof(seed); j++) {
-                struct timeval tv;
-                gettimeofday(&tv, NULL);
-                pid_t pid = getpid();
-                seed[j] = tv.tv_sec ^ tv.tv_usec ^ pid ^ (long)fp;
-            }
-        } else {
-            seed_initialized = 1;
-        }
-        if (fp) fclose(fp);
+        initializeRandomSeed();
     }
 
     while (len) {
@@ -973,6 +1215,58 @@ void getRandomHexChars(char *p, size_t len) {
 
     getRandomBytes((unsigned char *)p, len);
     for (j = 0; j < len; j++) p[j] = charset[p[j] & 0x0F];
+}
+
+/* Get random bytes for secret material. Returns 1 on success, 0 on failure.
+ *
+ * When built with TLS against OpenSSL 3 this draws from the RAND provider via
+ * RAND_priv_bytes(), so the provider configured in openssl.cnf supplies the
+ * secret. RAND_priv_bytes() rather than RAND_bytes() because OpenSSL keeps a
+ * separate DRBG for private material; the in-tree caller, ACL GENPASS, is
+ * secret, so the private one is the correct source.
+ *
+ * A failure returns 0 and the caller must fail closed. There is deliberately
+ * no fallback to getRandomBytes() in a provider build: its seed degrades to
+ * clock and pid entropy when /dev/urandom cannot be read, which is not an
+ * acceptable substitute for a secret.
+ *
+ * Builds that cannot reach a provider (no TLS, OpenSSL below 3, LibreSSL, and
+ * BUILD_TLS=module, which does not link libcrypto into the server) use
+ * getRandomBytes() and always return 1. That is what these call sites used
+ * before provider support existed, so those builds are unchanged.
+ *
+ * RAND_priv_bytes() takes an int length, so draw in INT_MAX sized chunks. */
+int getSecureRandomBytes(unsigned char *p, size_t len) {
+#ifdef HAVE_OPENSSL_PROVIDERS
+    while (len) {
+        int chunk = len > (size_t)INT_MAX ? INT_MAX : (int)len;
+
+        if (RAND_priv_bytes(p, chunk) != 1) return 0;
+        p += chunk;
+        len -= (size_t)chunk;
+    }
+    return 1;
+#else
+    getRandomBytes(p, len);
+    return 1;
+#endif
+}
+
+/* Like getSecureRandomBytes() but the output is restricted to the hex charset
+ * [0-9a-f]. Returns 1 on success, 0 on failure. On failure the buffer contents
+ * are unspecified, so callers must not read it; ACL GENPASS returns an error
+ * without touching it.
+ *
+ * As with getRandomHexChars() each byte yields one hex character, so this is 4
+ * bits of entropy per byte written; callers size the buffer for the strength
+ * they want, which is what ACL GENPASS's (bits + 3) / 4 does. */
+int getSecureRandomHexChars(char *p, size_t len) {
+    char *charset = "0123456789abcdef";
+    size_t j;
+
+    if (!getSecureRandomBytes((unsigned char *)p, len)) return 0;
+    for (j = 0; j < len; j++) p[j] = charset[p[j] & 0x0F];
+    return 1;
 }
 
 /* Given the filename, return the absolute path as an SDS string, or NULL
@@ -1048,21 +1342,16 @@ int pathIsBaseName(char *path) {
     return strchr(path, '/') == NULL && strchr(path, '\\') == NULL;
 }
 
-int fileExist(char *filename) {
-    struct stat statbuf;
-    return stat(filename, &statbuf) == 0 && S_ISREG(statbuf.st_mode);
-}
-
-int dirExists(char *dname) {
-    struct stat statbuf;
-    return stat(dname, &statbuf) == 0 && S_ISDIR(statbuf.st_mode);
-}
-
 int dirCreateIfMissing(char *dname) {
     if (mkdir(dname, 0755) != 0) {
         if (errno != EEXIST) {
             return -1;
-        } else if (!dirExists(dname)) {
+        }
+        struct stat statbuf;
+        if (stat(dname, &statbuf) != 0) {
+            return -1;
+        }
+        if (!S_ISDIR(statbuf.st_mode)) {
             errno = ENOTDIR;
             return -1;
         }
@@ -1123,6 +1412,11 @@ int dirRemove(char *dname) {
 
 sds makePath(char *path, char *filename) {
     return sdscatfmt(sdsempty(), "%s/%s", path, filename);
+}
+
+/* Sync file data (and essential metadata such as file size) to disk. */
+int fsyncFile(int fd) {
+    return valkey_fsync(fd);
 }
 
 /* Given the filename, sync the corresponding directory.
@@ -1370,4 +1664,93 @@ int snprintf_async_signal_safe(char *to, size_t n, const char *fmt, ...) {
     result = vsnprintf_async_signal_safe(to, n, fmt, args);
     va_end(args);
     return result;
+}
+
+/* Return the UNIX time in microseconds */
+long long ustime(void) {
+    static long long ust = 0;
+    static monotime mono_at_last_timeofday = 0;
+
+    /* Fast path. Only call gettimeofday() periodically and add monotonic delta.
+     * This avoids a syscall if we have a no-syscall monotonic clock. */
+    if (getMonotonicUs != NULL && monotonicGetType() == MONOTONIC_CLOCK_HW) {
+        monotime mono_now = getMonotonicUs();
+        monotime mono_since_gettimeofday = mono_now - mono_at_last_timeofday;
+        if (mono_since_gettimeofday < 1000) return ust + mono_since_gettimeofday;
+
+        /* Use time of day. */
+        mono_at_last_timeofday = mono_now;
+    }
+
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    ust = ((long long)tv.tv_sec) * 1000000;
+    ust += tv.tv_usec;
+    return ust;
+}
+
+/* Return the UNIX time in milliseconds */
+mstime_t mstime(void) {
+    return ustime() / 1000;
+}
+
+/* Writes a pointer into an 8 bytes field, padding with zeros on 32bit targets
+ * to ensure a consistent fixed width encoding. */
+void writePointerWithPadding(unsigned char *buf, const void *ptr) {
+    size_t ptr_size = sizeof(ptr); /* 4 on 32‑bit, 8 on 64‑bit */
+    memcpy(buf, &ptr, ptr_size);
+    /* if it is 32-bit system, pad the remaining 4 bytes with zero */
+    if (ptr_size == 4) memset(buf + ptr_size, 0, ptr_size);
+}
+
+/*
+ * Escape a Unicode string for JSON output, following RFC 7159:
+ * https://datatracker.ietf.org/doc/html/rfc7159#section-7
+ */
+sds escapeJsonString(sds s, const char *p, size_t len) {
+    s = sdscatlen(s, "\"", 1);
+    while (len--) {
+        switch (*p) {
+        case '\\':
+        case '"': s = sdscatprintf(s, "\\%c", *p); break;
+        case '\n': s = sdscatlen(s, "\\n", 2); break;
+        case '\f': s = sdscatlen(s, "\\f", 2); break;
+        case '\r': s = sdscatlen(s, "\\r", 2); break;
+        case '\t': s = sdscatlen(s, "\\t", 2); break;
+        case '\b': s = sdscatlen(s, "\\b", 2); break;
+        default: s = sdscatprintf(s, *(unsigned char *)p <= 0x1f ? "\\u%04x" : "%c", *p);
+        }
+        p++;
+    }
+    return sdscatlen(s, "\"", 1);
+}
+
+/* Tomas Wang's 64 bit integer hash */
+uint64_t wangHash64(uint64_t hash) {
+    hash = (~hash) + (hash << 21); /* hash = (hash << 21) - hash - 1; */
+    hash = hash ^ (hash >> 24);
+    hash = (hash + (hash << 3)) + (hash << 8); /* hash * 265 */
+    hash = hash ^ (hash >> 14);
+    hash = (hash + (hash << 2)) + (hash << 4); /* hash * 21 */
+    hash = hash ^ (hash >> 28);
+    hash = hash + (hash << 31);
+    return hash;
+}
+
+/* Lock-free, per-thread Bernoulli sampler: advances a thread-local xorshift64*
+ * PRNG and returns 1 with probability `percentage`/100, using only a multiply +
+ * compare (no modulo, and no glibc rand() internal lock) so it stays cheap on
+ * hot paths that call it for every event. */
+int bernoulliSampleHit(int percentage) {
+    static __thread uint64_t s = 0;
+    if (s == 0) {
+        s = (uint64_t)(uintptr_t)&s ^ 0x9E3779B97F4A7C15ULL; /* seed from stack address; multiplier from Vigna's xorshift64* paper */
+        s |= 1;                                              /* xorshift64 needs a nonzero state */
+    }
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    uint32_t r = (uint32_t)((s * 0x2545F4914F6CDD1DULL) >> 32); /* multiplier from Vigna's xorshift64* paper */
+    /* r/2^32 < pct/100  <=>  r*100 < pct*2^32  (no division). */
+    return (uint64_t)r * 100 < ((uint64_t)percentage << 32);
 }

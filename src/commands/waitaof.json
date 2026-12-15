@@ -1,6 +1,6 @@
 {
     "WAITAOF": {
-        "summary": "Blocks until all of the preceding write commands sent by the connection are written to the append-only file of the master and/or replicas.",
+        "summary": "Blocks until all of the preceding write commands sent by the connection are written to the append-only file of the primary and/or replicas.",
         "complexity": "O(1)",
         "group": "generic",
         "since": "7.2.0",
@@ -10,7 +10,9 @@
             "BLOCKING"
         ],
         "acl_categories": [
-            "CONNECTION"
+            "BLOCKING",
+            "CONNECTION",
+            "SLOW"
         ],
         "command_tips": [
             "REQUEST_POLICY:ALL_SHARDS",

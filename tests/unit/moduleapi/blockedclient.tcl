@@ -109,6 +109,21 @@ start_server {tags {"modules"}} {
         }
     }
 
+    test {RESP3 Pub/Sub client can be blocked by a module command} {
+        if {[lsearch $::denytags "resp3"] >= 0} {
+            error "skipped:resp3 denied"
+        }
+        set rd [valkey_client]
+        $rd hello 3
+        $rd readraw 1
+        assert_equal {#t} [$rd do_fake_bg_true]
+        $rd readraw 0
+        assert_equal {subscribe foo 1} [$rd subscribe foo]
+        $rd readraw 1
+        assert_equal {#t} [$rd do_fake_bg_true]
+        $rd close
+    }
+
 foreach call_type {nested normal} {
     test "Busy module command - $call_type" {
         set busy_time_limit 50
@@ -128,7 +143,7 @@ foreach call_type {nested normal} {
         # send another command after the blocked one, to make sure we don't attempt to process it
         $rd ping
         $rd flush
-
+        after 100
         # make sure we get BUSY error, and that we didn't get it too early
         assert_error {*BUSY Slow module operation*} {r ping}
         assert_morethan_equal [expr [clock clicks -milliseconds]-$start] $busy_time_limit
@@ -164,7 +179,7 @@ foreach call_type {nested normal} {
 }
 
     test {RM_Call from blocked client} {
-        set busy_time_limit 50
+        set busy_time_limit 5
         set old_time_limit [lindex [r config get busy-reply-threshold] 1]
         r config set busy-reply-threshold $busy_time_limit
 
@@ -297,6 +312,12 @@ foreach call_type {nested normal} {
         assert_match "OK" [r unblock_by_timer 100 100]
     }
     
+    test {Unmatched POSTPONED_LEN reply from a thread safe context does not crash the server} {
+        assert_equal {} [r postponed_unmatched_thread]
+        assert_equal OK [r postponed_unmatched_free]
+        assert_equal PONG [r ping]
+    }
+
     test "Unload the module - blockedclient" {
         assert_equal {OK} [r module unload blockedclient]
     }

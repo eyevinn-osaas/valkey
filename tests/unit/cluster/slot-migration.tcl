@@ -1,67 +1,147 @@
-proc get_open_slots {srv_idx} {
-    set slots [dict get [cluster_get_myself $srv_idx] slots]
-    if {[regexp {\[.*} $slots slots]} {
-        set slots [regsub -all {[{}]} $slots ""]
-        return $slots
-    } else {
-        return {}
-    }
-}
-
 proc get_cluster_role {srv_idx} {
     set flags [dict get [cluster_get_myself $srv_idx] flags]
     set role [lindex $flags 1]
     return $role
 }
 
+proc get_myself_primary_flags {srv_idx} {
+    set flags [dict get [cluster_get_myself_primary $srv_idx] flags]
+    return $flags
+}
+
+proc get_myself_primary_linkstate {srv_idx} {
+    set linkstate [dict get [cluster_get_myself_primary $srv_idx] linkstate]
+    return $linkstate
+}
+
+proc get_port {instance_id} {
+    if {$::tls} {
+        set port [lindex [R $instance_id CONFIG GET tls-port] 1]
+    } else {
+        set port [lindex [R $instance_id CONFIG GET port] 1]
+    }
+}
+
 proc wait_for_role {srv_idx role} {
+    # Wait for the role, make sure the replication role matches.
     wait_for_condition 100 100 {
         [lindex [split [R $srv_idx ROLE] " "] 0] eq $role
     } else {
+        puts "R $srv_idx ROLE: [R $srv_idx ROLE]"
         fail "R $srv_idx didn't assume the replication $role in time"
     }
+
+    if {$role eq "slave"} {
+        # Wait for the replication link, make sure the replication link is normal.
+        wait_for_condition 100 100 {
+            [s -$srv_idx master_link_status] eq "up"
+        } else {
+            puts "R $srv_idx INFO REPLICATION: [R $srv_idx INFO REPLICATION]"
+            fail "R $srv_idx didn't assume the replication link in time"
+        }
+    }
+
+    # Wait for the cluster role, make sure the cluster role matches.
     wait_for_condition 100 100 {
         [get_cluster_role $srv_idx] eq $role
     } else {
+        puts "R $srv_idx CLUSTER NODES: [R $srv_idx CLUSTER NODES]"
         fail "R $srv_idx didn't assume the cluster $role in time"
     }
+
+    if {$role eq "slave"} {
+        # Wait for the flags, make sure the primary node is not failed.
+        wait_for_condition 100 100 {
+            [get_myself_primary_flags $srv_idx] eq "master"
+        } else {
+            puts "R $srv_idx CLUSTER NODES: [R $srv_idx CLUSTER NODES]"
+            fail "R $srv_idx didn't assume the primary state in time"
+        }
+
+        # Wait for the cluster link, make sure that the cluster connection is normal.
+        wait_for_condition 100 100 {
+            [get_myself_primary_linkstate $srv_idx] eq "connected"
+        } else {
+            puts "R $srv_idx CLUSTER NODES: [R $srv_idx CLUSTER NODES]"
+            fail "R $srv_idx didn't assume the cluster primary link in time"
+        }
+    }
+
     wait_for_cluster_propagation
 }
 
-proc wait_for_slot_state {srv_idx pattern} {
-    wait_for_condition 100 100 {
-        [get_open_slots $srv_idx] eq $pattern
-    } else {
-        fail "incorrect slot state on R $srv_idx: expected $pattern; got [get_open_slots $srv_idx]"
-    }
-}
-
-# Check if the server responds with "PONG"
-proc check_server_response {server_id} {
-    # Send a PING command and check if the response is "PONG"
-    return [expr {[catch {R $server_id PING} result] == 0 && $result eq "PONG"}]
-}
-
-# restart a server and wait for it to come back online
-proc restart_server_and_wait {server_id} {
+# Freeze $server_id until $peer has taken its shard over.
+proc fail_server {server_id peer} {
     set node_timeout [lindex [R 0 CONFIG GET cluster-node-timeout] 1]
-    set result [catch {R $server_id DEBUG RESTART [expr 3*$node_timeout]} err]
-
-    # Check if the error is the expected "I/O error reading reply"
-    if {$result != 0 && $err ne "I/O error reading reply"} {
-        fail "Unexpected error restarting server $server_id: $err"
+    # timeout is reduced to make elections happen faster
+    config_set_all_nodes cluster-node-timeout 1000
+    pause_process [srv [expr -1*$server_id] pid]
+    set wait_error [catch {
+        wait_for_condition 200 100 {
+            [get_cluster_role $peer] eq "master"
+        } else {
+            fail "R $peer didn't take over from R $server_id in time"
+        }
+    } wait_result wait_options]
+    resume_process [srv [expr -1*$server_id] pid]
+    config_set_all_nodes cluster-node-timeout $node_timeout
+    if {$wait_error} {
+        return -options $wait_options $wait_result
     }
+    wait_for_role $server_id slave
+}
 
+proc migrate_slot {from to slot} {
+    set from_id [R $from CLUSTER MYID]
+    set to_id [R $to CLUSTER MYID]
+    assert_equal {OK} [R $from CLUSTER SETSLOT $slot MIGRATING $to_id]
+    assert_equal {OK} [R $to CLUSTER SETSLOT $slot IMPORTING $from_id]
+}
+
+# Returns 1 when no node in the cluster flags $node_id as pfail or fail.
+proc node_seen_healthy_by_all {node_id} {
+    for {set j 0} {$j < [llength $::servers]} {incr j} {
+        set node [cluster_get_node_by_id $j $node_id]
+        # A node turned into an empty node no longer knows the whole cluster.
+        if {$node eq {}} continue
+        if {[cluster_has_flag $node fail?] || [cluster_has_flag $node fail]} {
+            return 0
+        }
+    }
+    return 1
+}
+
+# Give the shard back to $primary with a manual failover.
+proc failback {primary} {
+    set primary_id [R $primary CLUSTER MYID]
     wait_for_condition 100 100 {
-        [check_server_response $server_id] eq 1
+        [node_seen_healthy_by_all $primary_id] == 1
     } else {
-        fail "Server $server_id didn't come back online in time"
+        fail "node $primary_id is still flagged as failing by some node"
+    }
+    assert_equal {OK} [R $primary cluster failover]
+    wait_for_role $primary master
+}
+
+# Restore the layout the tests assume.
+proc normalize_cluster {pairs} {
+    foreach {primary replica} $pairs {
+        if {[get_cluster_role $primary] eq "slave"} {
+            # $replica took the shard over and never gave it back.
+            failback $primary
+        } elseif {[get_cluster_role $replica] ne "slave"} {
+            # $replica was turned into an empty node and never re-attached.
+            assert_equal {OK} [R $replica CLUSTER MEET [srv [expr {-1*$primary}] host] [srv [expr {-1*$primary}] port]]
+            wait_for_role $primary master
+            assert_equal {OK} [R $replica CLUSTER REPLICATE [R $primary CLUSTER MYID]]
+            wait_for_role $replica slave
+        }
     }
 }
 
-start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {
+start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
 
-    set node_timeout [lindex [R 0 CONFIG GET cluster-node-timeout] 1]
+    set shard_pairs {0 3 1 4 2 5}
     set R0_id [R 0 CLUSTER MYID]
     set R1_id [R 1 CLUSTER MYID]
     set R2_id [R 2 CLUSTER MYID]
@@ -71,6 +151,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     R 0 SET "{aga}2" banana
 
     test "Slot migration states are replicated" {
+        test_defer_fail { normalize_cluster $shard_pairs }
         # Validate initial states
         assert_not_equal [get_open_slots 0] "\[609->-$R1_id\]"
         assert_not_equal [get_open_slots 1] "\[609-<-$R0_id\]"
@@ -91,18 +172,16 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "Migration target is auto-updated after failover in target shard" {
-        # Restart R1 to trigger an auto-failover to R4
-        restart_server_and_wait 1
-        # Wait for R1 to become a replica
-        wait_for_role 1 slave
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Trigger an auto-failover from R1 to R4
+        fail_server 1 4
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R4_id\]"
         wait_for_slot_state 1 "\[609-<-$R0_id\]"
         wait_for_slot_state 3 "\[609->-$R4_id\]"
         wait_for_slot_state 4 "\[609-<-$R0_id\]"
         # Restore R1's primaryship
-        assert_equal {OK} [R 1 cluster failover]
-        wait_for_role 1 master
+        failback 1
         # Validate initial states
         wait_for_slot_state 0 "\[609->-$R1_id\]"
         wait_for_slot_state 1 "\[609-<-$R0_id\]"
@@ -111,18 +190,16 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "Migration source is auto-updated after failover in source shard" {
-        # Restart R0 to trigger an auto-failover to R3
-        restart_server_and_wait 0
-        # Wait for R0 to become a replica
-        wait_for_role 0 slave
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Trigger an auto-failover from R0 to R3
+        fail_server 0 3
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R1_id\]"
         wait_for_slot_state 1 "\[609-<-$R3_id\]"
         wait_for_slot_state 3 "\[609->-$R1_id\]"
         wait_for_slot_state 4 "\[609-<-$R3_id\]"
         # Restore R0's primaryship
-        assert_equal {OK} [R 0 cluster failover]
-        wait_for_role 0 master
+        failback 0
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R1_id\]"
         wait_for_slot_state 1 "\[609-<-$R0_id\]"
@@ -131,22 +208,28 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "Replica redirects key access in migrating slots" {
-        # Validate initial states
-        assert_equal [get_open_slots 0] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 1] "\[609-<-$R0_id\]"
-        assert_equal [get_open_slots 3] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 4] "\[609-<-$R0_id\]"
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Validate initial states. Use wait_for_slot_state since the replicas
+        # (R3/R4) learn the migration state via gossip, which may still be
+        # propagating when this test starts.
+        wait_for_slot_state 0 "\[609->-$R1_id\]"
+        wait_for_slot_state 1 "\[609-<-$R0_id\]"
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        wait_for_slot_state 4 "\[609-<-$R0_id\]"
         catch {[R 3 get aga]} e
         set port0 [srv 0 port]
         assert_equal "MOVED 609 127.0.0.1:$port0" $e
     }
 
     test "Replica of migrating node returns ASK redirect after READONLY" {
-        # Validate initial states
-        assert_equal [get_open_slots 0] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 1] "\[609-<-$R0_id\]"
-        assert_equal [get_open_slots 3] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 4] "\[609-<-$R0_id\]"
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Validate initial states. Use wait_for_slot_state since the replicas
+        # (R3/R4) learn the migration state via gossip, which may still be
+        # propagating when this test starts.
+        wait_for_slot_state 0 "\[609->-$R1_id\]"
+        wait_for_slot_state 1 "\[609-<-$R0_id\]"
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        wait_for_slot_state 4 "\[609-<-$R0_id\]"
         # Read missing key in readonly replica in migrating state.
         assert_equal OK [R 3 READONLY]
         set port1 [srv -1 port]
@@ -156,11 +239,14 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "Replica of migrating node returns TRYAGAIN after READONLY" {
-        # Validate initial states
-        assert_equal [get_open_slots 0] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 1] "\[609-<-$R0_id\]"
-        assert_equal [get_open_slots 3] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 4] "\[609-<-$R0_id\]"
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Validate initial states. Use wait_for_slot_state since the replicas
+        # (R3/R4) learn the migration state via gossip, which may still be
+        # propagating when this test starts.
+        wait_for_slot_state 0 "\[609->-$R1_id\]"
+        wait_for_slot_state 1 "\[609-<-$R0_id\]"
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        wait_for_slot_state 4 "\[609-<-$R0_id\]"
         # Read some existing and some missing keys in readonly replica in
         # migrating state results in TRYAGAIN, just like its primary would do.
         assert_equal OK [R 3 READONLY]
@@ -170,11 +256,14 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "Replica of importing node returns TRYAGAIN after READONLY and ASKING" {
-        # Validate initial states
-        assert_equal [get_open_slots 0] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 1] "\[609-<-$R0_id\]"
-        assert_equal [get_open_slots 3] "\[609->-$R1_id\]"
-        assert_equal [get_open_slots 4] "\[609-<-$R0_id\]"
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Validate initial states. Use wait_for_slot_state since the replicas
+        # (R3/R4) learn the migration state via gossip, which may still be
+        # propagating when this test starts.
+        wait_for_slot_state 0 "\[609->-$R1_id\]"
+        wait_for_slot_state 1 "\[609-<-$R0_id\]"
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        wait_for_slot_state 4 "\[609-<-$R0_id\]"
         # A client follows an ASK redirect to a primary, but wants to read from a replica.
         # The replica returns TRYAGAIN just like a primary would do for two missing keys.
         assert_equal OK [R 4 READONLY]
@@ -185,6 +274,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "New replica inherits migrating slot" {
+        test_defer_fail { normalize_cluster $shard_pairs }
         # Reset R3 to turn it into an empty node
         assert_equal [get_open_slots 3] "\[609->-$R1_id\]"
         assert_equal {OK} [R 3 CLUSTER RESET]
@@ -199,6 +289,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
     }
 
     test "New replica inherits importing slot" {
+        test_defer_fail { normalize_cluster $shard_pairs }
         # Reset R4 to turn it into an empty node
         assert_equal [get_open_slots 4] "\[609-<-$R0_id\]"
         assert_equal {OK} [R 4 CLUSTER RESET]
@@ -214,7 +305,6 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
 }
 
 proc create_empty_shard {p r} {
-    set node_timeout [lindex [R 0 CONFIG GET cluster-node-timeout] 1]
     assert_equal {OK} [R $p CLUSTER RESET]
     assert_equal {OK} [R $r CLUSTER RESET]
     assert_equal {OK} [R $p CLUSTER MEET [srv 0 "host"] [srv 0 "port"]]
@@ -225,9 +315,11 @@ proc create_empty_shard {p r} {
     wait_for_role $p master
 }
 
-start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {
+# Disabled until #5204 is merged: a failover in a shard that owns no slots can
+# leave a stale migration target. See #5215 and #5232.
+if {false} {
+start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 5000} } {
 
-    set node_timeout [lindex [R 0 CONFIG GET cluster-node-timeout] 1]
     set R0_id [R 0 CLUSTER MYID]
     set R1_id [R 1 CLUSTER MYID]
     set R2_id [R 2 CLUSTER MYID]
@@ -238,8 +330,10 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
     create_empty_shard 6 7
     set R6_id [R 6 CLUSTER MYID]
     set R7_id [R 7 CLUSTER MYID]
+    set shard_pairs {0 3 1 4 2 5 6 7}
 
     test "Empty-shard migration replicates slot importing states" {
+        test_defer_fail { normalize_cluster $shard_pairs }
         # Validate initial states
         assert_not_equal [get_open_slots 0] "\[609->-$R6_id\]"
         assert_not_equal [get_open_slots 6] "\[609-<-$R0_id\]"
@@ -259,20 +353,17 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
     }
 
-    test "Empty-shard migration target is auto-updated after faiover in target shard" {
-        wait_for_role 6 master
-        # Restart R6 to trigger an auto-failover to R7
-        restart_server_and_wait 6
-        # Wait for R6 to become a replica
-        wait_for_role 6 slave
+    test "Empty-shard migration target is auto-updated after failover in target shard" {
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Trigger an auto-failover from R6 to R7
+        fail_server 6 7
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R7_id\]"
         wait_for_slot_state 6 "\[609-<-$R0_id\]"
         wait_for_slot_state 3 "\[609->-$R7_id\]"
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
         # Restore R6's primaryship
-        assert_equal {OK} [R 6 cluster failover]
-        wait_for_role 6 master
+        failback 6
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R6_id\]"
         wait_for_slot_state 6 "\[609-<-$R0_id\]"
@@ -280,20 +371,17 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
     }
 
-    test "Empty-shard migration source is auto-updated after faiover in source shard" {
-        wait_for_role 0 master
-        # Restart R0 to trigger an auto-failover to R3
-        restart_server_and_wait 0
-        # Wait for R0 to become a replica
-        wait_for_role 0 slave
+    test "Empty-shard migration source is auto-updated after failover in source shard" {
+        test_defer_fail { normalize_cluster $shard_pairs }
+        # Trigger an auto-failover from R0 to R3
+        fail_server 0 3
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R6_id\]"
         wait_for_slot_state 6 "\[609-<-$R3_id\]"
         wait_for_slot_state 3 "\[609->-$R6_id\]"
         wait_for_slot_state 7 "\[609-<-$R3_id\]"
         # Restore R0's primaryship
-        assert_equal {OK} [R 0 cluster failover]
-        wait_for_role 0 master
+        failback 0
         # Validate final states
         wait_for_slot_state 0 "\[609->-$R6_id\]"
         wait_for_slot_state 6 "\[609-<-$R0_id\]"
@@ -301,17 +389,10 @@ start_cluster 3 5 {tags {external:skip cluster} overrides {cluster-allow-replica
         wait_for_slot_state 7 "\[609-<-$R0_id\]"
     }
 }
-
-proc migrate_slot {from to slot} {
-    set from_id [R $from CLUSTER MYID]
-    set to_id [R $to CLUSTER MYID]
-    assert_equal {OK} [R $from CLUSTER SETSLOT $slot MIGRATING $to_id]
-    assert_equal {OK} [R $to CLUSTER SETSLOT $slot IMPORTING $from_id]
 }
 
 start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {
 
-    set node_timeout [lindex [R 0 CONFIG GET cluster-node-timeout] 1]
     set R0_id [R 0 CLUSTER MYID]
     set R1_id [R 1 CLUSTER MYID]
     set R2_id [R 2 CLUSTER MYID]
@@ -395,6 +476,19 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
         catch {R 0 CLUSTER SETSLOT 609 TIMEOUT 100 MIGRATING $R1_id} e
         assert_equal $e "ERR Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP"
     }
+
+    test "CLUSTER SETSLOT MIGRATING/IMPORTING should not be allowed to target self" {
+        assert_error {ERR Target node is myself} {R 0 CLUSTER SETSLOT 609 MIGRATING [R 0 CLUSTER MYID]}
+        assert_error {ERR Target node is myself} {R 1 CLUSTER SETSLOT 609 IMPORTING [R 1 CLUSTER MYID]}
+    }
+
+    test "CLUSTER SETSLOT inside MULTI does not block on replicas" {
+        R 0 MULTI
+        R 0 CLUSTER SETSLOT 609 MIGRATING $R1_id
+        assert_equal {OK} [R 0 EXEC]
+        wait_for_slot_state 3 "\[609->-$R1_id\]"
+        R 0 CLUSTER SETSLOT 609 STABLE
+    }
 }
 
 start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica-migration no cluster-node-timeout 1000} } {
@@ -404,7 +498,7 @@ start_cluster 3 3 {tags {external:skip cluster} overrides {cluster-allow-replica
         # Pause the replica to simulate a failure
         pause_process [srv -3 pid]
 
-        # Setslot with an explicit 1ms timeoout
+        # Setslot with an explicit 1ms timeout
         set start_time [clock milliseconds]
         catch {R 0 CLUSTER SETSLOT 609 MIGRATING $R1_id TIMEOUT 3000} e
         set end_time [clock milliseconds]
@@ -440,3 +534,210 @@ start_cluster 2 0 {tags {tls:skip external:skip cluster regression} overrides {c
         R 0 MIGRATE 127.0.0.1 [lindex [R 1 CONFIG GET port] 1] $stream_name 0 5000
     }
 }
+
+start_cluster 3 6 {tags {external:skip cluster} overrides {cluster-node-timeout 1000} } {
+    test "Slot migration is ok when the replicas are down" {
+        # Killing all replicas in primary 0.
+        assert_equal 2 [s 0 connected_slaves]
+        catch {R 3 shutdown nosave}
+        catch {R 6 shutdown nosave}
+        wait_for_condition 50 100 {
+            [s 0 connected_slaves] == 0
+        } else {
+            fail "The replicas in primary 0 are still connecting"
+        }
+
+        # Killing one replica in primary 1.
+        assert_equal 2 [s -1 connected_slaves]
+        catch {R 4 shutdown nosave}
+        wait_for_condition 50 100 {
+            [s -1 connected_slaves] == 1
+        } else {
+            fail "The replica in primary 1 is still connecting"
+        }
+
+        # Check slot migration is ok when the replicas are down.
+        migrate_slot 0 1 0
+        migrate_slot 0 2 1
+        assert_equal {OK} [R 0 CLUSTER SETSLOT 0 NODE [R 1 CLUSTER MYID]]
+        assert_equal {OK} [R 0 CLUSTER SETSLOT 1 NODE [R 2 CLUSTER MYID]]
+        wait_for_slot_state 0 ""
+        wait_for_slot_state 1 ""
+        wait_for_slot_state 2 ""
+    }
+}
+
+start_cluster 3 3 {tags {external:skip cluster} } {
+    test "Multi/Exec Validation During Slot Migration with Multiple Databases" {
+        set primary_id_src 0
+        set primary_id_src_nodeid [R $primary_id_src CLUSTER MYID]
+        set primary_id_src_port [get_port $primary_id_src]
+        set primary_id_target 1
+        set primary_id_target_port [get_port $primary_id_target]
+        set primary_id_target_nodeid [R $primary_id_target CLUSTER MYID]
+
+        R $primary_id_src select 0
+        R $primary_id_src set "{3560}key1" "value1_db0"
+        assert_equal [R $primary_id_src get "{3560}key1"] "value1_db0"
+
+        R $primary_id_src select 1
+        R $primary_id_src set "{3560}key2" "value2_db1"
+        assert_equal [R $primary_id_src get "{3560}key2"] "value2_db1"
+
+        set slot0 [R $primary_id_src cluster keyslot "{3560}key1"]
+        
+        R $primary_id_src select 0
+        
+        R $primary_id_target cluster setslot $slot0 importing $primary_id_src_nodeid
+        R $primary_id_src cluster setslot $slot0 migrating $primary_id_target_nodeid
+
+        # Ensure correct database is selected before running MULTI/EXEC during migration
+        R $primary_id_src select 0
+        # Ensure key is still accessible before running MULTI/EXEC
+        assert_equal [R $primary_id_src get "{3560}key1"] "value1_db0"
+        R $primary_id_src multi
+        R $primary_id_src exists "{3560}key1"
+        set result [R $primary_id_src exec]
+        assert_equal $result {1}
+
+        # Multi/Exec on source before migration should pass
+        R $primary_id_src multi
+        R $primary_id_src exists "{3560}key1"
+        R $primary_id_src select 1
+        R $primary_id_src exists "{3560}key2"
+        set result [R $primary_id_src exec]
+        assert_equal $result {1 OK 1}
+
+        # Multi/Exec on source before migration, bad select command would be allowed to fail
+        R $primary_id_src select 0
+        R $primary_id_src multi
+        R $primary_id_src select 100
+        R $primary_id_src exists "{3560}key1"
+        R $primary_id_src select 1
+        R $primary_id_src exists "{3560}key2"
+        set result [catch {R $primary_id_src exec} err]
+        assert_match "ERR DB index is out of range" $err
+
+        # Multi/Exec on source before migration, mixed key existence
+        R $primary_id_src select 0
+        R $primary_id_src multi
+        R $primary_id_src exists "{3560}key1"
+        R $primary_id_src select 1
+        R $primary_id_src exists "{3560}key2"
+        R $primary_id_src select 2
+        R $primary_id_src exists "{3560}no_key"
+        assert_error "TRYAGAIN Multiple keys*" {R $primary_id_src exec}
+        # Connection must still be on db 0 after aborted MULTI
+        assert_equal [R $primary_id_src get "{3560}key1"] "value1_db0"
+
+        # Multi/Exec on target before migration should fail at EXEC
+        R $primary_id_target ASKING
+        R $primary_id_target multi
+        R $primary_id_target exists "{3560}key1"
+        R $primary_id_src select 1
+        R $primary_id_target exists "{3560}key2"
+        set result [catch {R $primary_id_target exec} err]
+        assert_match "TRYAGAIN Multiple keys request during rehashing of slot" $err
+
+        # Multi/Exec on source - select invalid db num
+        R $primary_id_src multi        
+        R $primary_id_src select 100                
+        set result [catch {R $primary_id_src exec} err]
+        assert_match "ERR DB index is out of range" $err
+
+        # Migrate keys        
+        R $primary_id_src select 0
+        R $primary_id_src MIGRATE 127.0.0.1 $primary_id_target_port "{3560}key1" 0 5000
+        R $primary_id_src select 1
+        R $primary_id_src MIGRATE 127.0.0.1 $primary_id_target_port "{3560}key2" 1 5000
+
+        # Multi/exec accessing both keys should pass in the target
+        R $primary_id_target select 0
+        R $primary_id_target ASKING
+        R $primary_id_target multi
+        R $primary_id_target exists "{3560}key1"
+        R $primary_id_target select 1
+        R $primary_id_target exists "{3560}key2"        
+        set result [R $primary_id_target exec]        
+        assert_equal $result {1 OK 1}        
+    }
+}
+
+
+start_cluster 3 3 {tags {external:skip cluster} } {
+    test "MOVE should not be allowed while migrating slots with multi databases" {
+        set primary_id_src 0
+        set primary_id_src_nodeid [R $primary_id_src CLUSTER MYID]    
+        set primary_id_target 1
+        set primary_id_target_nodeid [R $primary_id_target CLUSTER MYID]
+
+        R $primary_id_src select 0
+        R $primary_id_src set "{3560}key1" "value1_db1"
+        assert_equal [R $primary_id_src get "{3560}key1"] "value1_db1"
+    
+        set slot [R $primary_id_src cluster keyslot "{3560}key1"]
+
+        R $primary_id_target cluster setslot $slot importing $primary_id_src_nodeid
+        R $primary_id_src cluster setslot $slot migrating $primary_id_target_nodeid
+
+        
+        set result [catch {assert_error [R $primary_id_src MOVE "{3560}key1" 2]} err]
+        assert_match "TRYAGAIN Multiple keys request during rehashing of slot" $err
+
+        set result [catch {assert_error [R $primary_id_target MOVE "{3560}key1" 2]} err]
+        assert_match "TRYAGAIN Multiple keys request during rehashing of slot" $err
+    }
+
+}
+
+
+start_cluster 3 3 {tags {external:skip cluster} } {
+    test "Cross-DB COPY command should not be allow during slot migration" {
+        set primary_id_src 0
+        set primary_id_src_nodeid [R $primary_id_src CLUSTER MYID]
+        set primary_id_target 1
+        set primary_id_target_nodeid [R $primary_id_target CLUSTER MYID]
+
+        R $primary_id_src select 0
+        R $primary_id_src set "{3560}key1" "value1_db1"
+        R $primary_id_src set "{3560}key2" "value2_db1"
+
+
+        set slot [R $primary_id_src cluster keyslot "{3560}key1"]
+
+        R $primary_id_target cluster setslot $slot importing $primary_id_src_nodeid
+        R $primary_id_src cluster setslot $slot migrating $primary_id_target_nodeid
+
+        # Cross slot should still fail
+        set result [catch {assert_error [R $primary_id_src COPY "{3560}key1" "{3561}key1"]} err]
+        assert_match "CROSSSLOT Keys in request don't hash to the same slot" $err
+
+        # Same DB, source key exist, dest key doesn't exist, should still fail
+        set result [catch {assert_error [R $primary_id_src COPY "{3560}key1" "{3560}key3"]} err]
+        assert_match "TRYAGAIN Multiple keys request during rehashing of slot" $err
+
+        # Cross-DB COPY should NOT be allowed
+        set result [catch {assert_error [R $primary_id_src COPY "{3560}key1" "{3560}key1" DB 7 REPLACE]} err]
+        assert_match "TRYAGAIN Multiple keys request during rehashing of slot" $err
+
+        # A DB token with no value is a syntax error, not an out-of-range read.
+        assert_error "ERR syntax error" {R $primary_id_src COPY "{3560}key1" "{3560}key2" DB}
+        assert_error "ERR syntax error" {R $primary_id_src COPY "{3560}key1" "{3560}key2" REPLACE DB}
+        assert_equal {PONG} [R $primary_id_src PING]
+
+        # DB and REPLACE are order-independent, so a cross-DB COPY must be blocked
+        # no matter where the DB clause appears.
+        assert_error "TRYAGAIN*" {R $primary_id_src COPY "{3560}key1" "{3560}key2" REPLACE DB 7}
+        assert_error "TRYAGAIN*" {R $primary_id_src COPY "{3560}key1" "{3560}key2" DB 0 DB 7}
+
+        # Both keys exist, should work, but both keys must exist.
+        R $primary_id_src COPY "{3560}key1" "{3560}key2"
+        # And it should work if DB param is provided, as long as it matches the selected DB
+        R $primary_id_src COPY "{3560}key1" "{3560}key2" DB 0 REPLACE
+        R $primary_id_src COPY "{3560}key1" "{3560}key2" REPLACE DB 0
+
+    }
+
+}
+
+

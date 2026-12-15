@@ -9,6 +9,9 @@ start_server {tags {"aofrw external:skip logreqres:skip"} overrides {save {}}} {
     foreach rdbpre {yes no} {
         r config set aof-use-rdb-preamble $rdbpre
         test "AOF rewrite during write load: RDB preamble=$rdbpre" {
+            # Start with an empty db
+            r flushall
+
             # Start a write load for 10 seconds
             set master [srv 0 client]
             set master_host [srv 0 host]
@@ -70,12 +73,9 @@ start_server {tags {"aofrw external:skip"} overrides {aof-use-rdb-preamble no}} 
         r bgrewriteaof
 
         # disable AOF and wait for the child to be killed
+        set loglines [count_log_lines 0]
         r config set appendonly no
-        wait_for_condition 50 100 {
-            [string match {*Killing*AOF*child*} [exec tail -5 < [srv 0 stdout]]]
-        } else {
-            fail "Can't find 'Killing AOF child' into recent logs"
-        }
+        wait_for_log_messages 0 {"*Killing*AOF*child*"} $loglines 100 100
         r config set rdb-key-save-delay 0
     }
 
@@ -166,7 +166,7 @@ start_server {tags {"aofrw external:skip"} overrides {aof-use-rdb-preamble no}} 
     }
 
     foreach d {string int} {
-        foreach e {listpack skiplist} {
+        foreach e {listpack btree} {
             test "AOF rewrite of zset with $e encoding, $d data" {
                 r flushall
                 if {$e eq {listpack}} {set len 10} else {set len 1000}

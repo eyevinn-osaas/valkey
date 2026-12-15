@@ -48,12 +48,13 @@ test "Main db not affected when fail to diskless load" {
     set num 10000
     set value [string repeat A 1024]
     set rd [valkey_deferring_client valkey $master_id]
+    $rd client reply off
     for {set j 0} {$j < $num} {incr j} {
         $rd set $j $value
+        if {$j % 1000 == 0} {$rd flush}
     }
-    for {set j 0} {$j < $num} {incr j} {
-        $rd read
-    }
+    $rd client reply on
+    assert_equal OK [$rd read]
 
     # Start the replica again
     resume_process [srv $replica_id pid]
@@ -77,6 +78,11 @@ test "Main db not affected when fail to diskless load" {
     } else {
         fail "Fail to stop the full sync"
     }
+
+    # Since we paused the primary node earlier, the replica may enter
+    # cluster down due to primary node pfail. Here set allow read to
+    # prevent subsequent read errors.
+    $replica config set cluster-allow-reads-when-down yes
 
     # Replica keys and keys to slots map still both are right
     assert_equal {1} [$replica get $slot0_key]

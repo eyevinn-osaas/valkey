@@ -67,7 +67,7 @@ start_server {tags {"expire"}} {
         list [r ttl x] [r persist x] [r ttl x] [r get x]
     } {50 1 -1 foo}
 
-    test {PERSIST returns 0 against non existing or non volatile keys} {
+    test {PERSIST returns 0 against nonexistent or non volatile keys} {
         r set x foo
         list [r persist foo] [r persist nokeyatall]
     } {0 0}
@@ -141,6 +141,31 @@ start_server {tags {"expire"}} {
         if {$::verbose} { puts "PEXPIREAT sub-second expire test attempts: $j" }
         list $e $f
     } {somevalue {}}
+
+    test {EXPIRE / EXPIREAT / PEXPIRE / PEXPIREAT Expiration time is already expired} {
+        r flushall
+        r config resetstat
+
+        r set x somevalue
+        r expire x -1
+        assert_equal {0} [r exists x]
+        assert_equal {1} [s expired_keys]
+
+        r set x somevalue
+        r expireat x [expr [clock seconds] - 1]
+        assert_equal {0} [r exists x]
+        assert_equal {2}  [s expired_keys]
+
+        r set x somevalue
+        r pexpire x -1000
+        assert_equal {0} [r exists x]
+        assert_equal {3} [s expired_keys]
+
+        r set x somevalue
+        r pexpireat x [expr [clock milliseconds] - 1000]
+        assert_equal {0} [r exists x]
+        assert_equal {4} [s expired_keys]
+    }
 
     test {TTL returns time to live in seconds} {
         r del x
@@ -265,6 +290,35 @@ start_server {tags {"expire"}} {
         set e
     } {ERR invalid expire time in 'getex' command}
 
+    test {GETEX and SET with relative expire overflow when basetime is added} {
+        r set foo bar
+
+        # The value fits in a long long, but adding the current time overflows.
+        assert_error "ERR invalid expire time in 'getex' command" {r GETEX foo PX 9223372036854775807}
+        assert_error "ERR invalid expire time in 'getex' command" {r GETEX foo PX 9223372036854770000}
+        # EX value passes the LLONG_MAX/1000 check but overflows once basetime is added.
+        assert_error "ERR invalid expire time in 'getex' command" {r GETEX foo EX 9223372036854775}
+
+        # SET shares the same expire parsing path.
+        assert_error "ERR invalid expire time in 'set' command" {r SET foo bar PX 9223372036854775807}
+        assert_error "ERR invalid expire time in 'set' command" {r SET foo bar EX 9223372036854775}
+
+        # The key must be untouched: still present, no TTL.
+        assert_equal {bar} [r get foo]
+        assert_equal {-1} [r ttl foo]
+    }
+
+    test {GETEX with error expiration time} {
+        r del foo
+        assert_error {ERR value is not an integer or out of range} {r getex foo ex abcd}
+        r set foo bar
+        assert_error {ERR value is not an integer or out of range} {r getex foo px -abcd}
+        r del foo
+        r hset foo f v
+        assert_error {ERR value is not an integer or out of range} {r getex foo exat -abcd}
+        r del foo
+    }
+
     test {EXPIRE with big integer overflows when converted to milliseconds} {
         r set foo bar
 
@@ -368,7 +422,7 @@ start_server {tags {"expire"}} {
                 {set foo10 bar}
                 {pexpireat foo10 *}
                 {set foo11 bar}
-                {del foo11}
+                {unlink foo11}
                 {set foo12 bar}
                 {pexpireat foo12 *}
                 {set foo13 bar}
@@ -485,6 +539,9 @@ start_server {tags {"expire"}} {
         set encoded [r dump foo5]
         r restore foo6 100000 $encoded
         r restore foo7 [expr [clock milliseconds]+100000] $encoded absttl
+        # MSETEX and HSETEX with a repeated expire option
+        r msetex 1 foo8 bar ex 100 ex 200
+        r hsetex foo9 px 100000 px 200000 fields 1 f v
 
         assert_replication_stream $repl {
             {select *}
@@ -500,7 +557,7 @@ start_server {tags {"expire"}} {
             {set foo3 bar}
             {pexpireat foo3 *}
             {pexpireat foo3 *}
-            {del foo3}
+            {unlink foo3}
             {set foo4 bar}
             {pexpireat foo4 *}
             {pexpireat foo4 *}
@@ -509,6 +566,8 @@ start_server {tags {"expire"}} {
             {set foo5 bar}
             {restore foo6 * * ABSTTL}
             {restore foo7 * * absttl}
+            {msetex 1 foo8 bar PXAT *}
+            {hsetex foo9 PXAT * fields 1 f v}
         }
         close_replication_stream $repl
     } {} {needs:repl}
@@ -574,7 +633,29 @@ start_server {tags {"expire"}} {
             }
         }
 
-        test {expired key which is created in writeable replicas should be deleted by active expiry} {
+        test {MSETEX and HSETEX with a repeated expire option are replicated with the last one} {
+            $replica replicaof $primary_host $primary_port
+            wait_for_sync $replica
+            $primary msetex 1 foo18 bar ex 100 ex 200
+            $primary msetex 1 foo19 bar px 100000 px 200000
+            $primary msetex 1 foo20 bar exat [expr [clock seconds]+100] exat [expr [clock seconds]+200]
+            $primary hsetex foo21 ex 100 ex 200 fields 1 f v
+            $primary hsetex foo22 px 100000 px 200000 fields 1 f v
+            $primary hsetex foo23 exat [expr [clock seconds]+100] exat [expr [clock seconds]+200] fields 1 f v
+            # Keys and values named like the option
+            $primary msetex 1 ex ex ex 100 ex 200
+            $primary hsetex px px 100000 px 200000 fields 1 f v
+            wait_for_ofs_sync $primary $replica
+
+            foreach key {foo18 foo19 foo20 ex} {
+                assert_equal [$primary pexpiretime $key] [$replica pexpiretime $key]
+            }
+            foreach key {foo21 foo22 foo23 px} {
+                assert_equal [$primary hpexpiretime $key FIELDS 1 f] [$replica hpexpiretime $key FIELDS 1 f]
+            }
+        }
+
+        test {expired key which is created in writable replicas should be deleted by active expiry} {
             $primary flushall
             $replica config set replica-read-only no
             foreach {yes_or_no} {yes no} {
@@ -597,6 +678,45 @@ start_server {tags {"expire"}} {
         r set foo bar
         r ttl foo
     } {-1}
+
+    test {SET keeps the expires table consistent when adding and overwriting keys} {
+        r flushall
+        r set volatile{t} bar EX 100
+        r set added{t} bar
+        r set overwritten{t} bar
+        r set overwritten{t} bar2
+        assert_equal -1 [r ttl added{t}]
+        assert_equal -1 [r ttl overwritten{t}]
+        assert_range [r ttl volatile{t}] 90 100
+        assert_match {*keys=3,expires=1,*} [r info keyspace]
+
+        r set volatile{t} bar2
+        assert_equal -1 [r ttl volatile{t}]
+        assert_match {*keys=3,expires=0*} [r info keyspace]
+
+        # Non-EMBSTR values take the swap branch of dbSetValue(), which keeps
+        # the old object (and its expire) in the keyspace.
+        r set volatile{t} [string repeat x 200] EX 100
+        r set volatile{t} [string repeat y 200]
+        assert_equal -1 [r ttl volatile{t}]
+        assert_match {*keys=3,expires=0,*} [r info keyspace]
+
+        # The other setKey() callers overwriting a key with a TTL.
+        r rpush list{t} 3 1 2
+        r sadd set{t} a b
+        r zadd zset{t} 1 a
+        foreach cmd {
+            {getset volatile{t} v}
+            {sort list{t} store volatile{t}}
+            {sunionstore volatile{t} set{t}}
+            {zunionstore volatile{t} 1 zset{t}}
+        } {
+            r set volatile{t} [string repeat x 200] EX 100
+            r {*}$cmd
+            assert_equal -1 [r ttl volatile{t}]
+            assert_match {*keys=6,expires=0,*} [r info keyspace]
+        }
+    }
 
     test {SET - use KEEPTTL option, TTL should not be removed} {
         r set foo bar EX 100
@@ -629,7 +749,7 @@ start_server {tags {"expire"}} {
        r ttl foo
     } {-1} {needs:debug}
 
-    test {GETEX propagate as to replica as PERSIST, DEL, or nothing} {
+    test {GETEX propagate as to replica as PERSIST, UNLINK, or nothing} {
         # In the above tests, many keys with random expiration times are set, flush
         # the DBs to avoid active expiry kicking in and messing the replication streams.
         r flushall
@@ -642,7 +762,7 @@ start_server {tags {"expire"}} {
            {select *}
            {set foo bar PXAT *}
            {persist foo}
-           {del foo}
+           {unlink foo}
         }
         close_replication_stream $repl
     } {} {needs:repl}
@@ -755,7 +875,7 @@ start_server {tags {"expire"}} {
         assert_equal [r TTL foo] -2
     } {}
 
-    test {EXPIRE with negative expiry on a non-valitale key} {
+    test {EXPIRE with negative expiry on a non-volatile key} {
         r SET foo bar
         assert_equal [r EXPIRE foo -10 LT] 1
         assert_equal [r TTL foo] -2
@@ -784,7 +904,7 @@ start_server {tags {"expire"}} {
 
         assert_replication_stream $repl {
             {select *}
-            {del foo}
+            {unlink foo}
             {set x 1}
         }
         close_replication_stream $repl
@@ -805,8 +925,8 @@ start_server {tags {"expire"}} {
 
         assert_replication_stream $repl {
             {select *}
-            {del foo*}
-            {del foo*}
+            {unlink foo*}
+            {unlink foo*}
         }
         close_replication_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
@@ -826,11 +946,271 @@ start_server {tags {"expire"}} {
 
         assert_replication_stream $repl {
             {select *}
-            {del foo*}
-            {del foo*}
+            {unlink foo*}
+            {unlink foo*}
         }
         close_replication_stream $repl
         assert_equal [r debug set-active-expire 1] {OK}
+    } {} {needs:debug}
+
+    test {import-source can be closed when import-mode is off} {
+        r config set import-mode no
+        assert_error "ERR Server is not in import mode" {r client import-source on}
+
+        r config set import-mode yes
+        assert_equal [r client import-source on] {OK}
+        assert_match {*flags=I*} [r client list id [r client id]]
+
+        r config set import-mode no
+        assert_equal [r client import-source off] {OK}
+        assert_match {*flags=N*} [r client list id [r client id]]
+    }
+
+    test {Import mode should forbid active expiration} {
+        r flushall
+
+        r config set import-mode yes
+        assert_equal [r client import-source on] {OK}
+
+        r set foo1 bar PX 1
+        r set foo2 bar PX 1
+        after 10
+
+        assert_equal [r dbsize] {2}
+
+        assert_equal [r client import-source off] {OK}
+        r config set import-mode no
+
+        # Verify all keys have expired
+        wait_for_condition 40 100 {
+            [r dbsize] eq 0
+        } else {
+            fail "Keys did not actively expire."
+        }
+    }
+
+    test {Import mode should forbid lazy expiration} {
+        r flushall
+        r debug set-active-expire 0 
+
+        r config set import-mode yes
+        assert_equal [r client import-source on] {OK}
+
+        r set foo1 1 PX 1
+        after 10
+
+        r get foo1
+        assert_equal [r dbsize] {1}
+
+        assert_equal [r client import-source off] {OK}
+        r config set import-mode no
+
+        r get foo1
+
+        assert_equal [r dbsize] {0}
+
+        assert_equal [r debug set-active-expire 1] {OK}
+    } {} {needs:debug}
+
+    test {Client can visit expired key in import-source state} {
+        r flushall
+
+        r config set import-mode yes
+
+        r set foo1 1 PX 1
+        after 10
+
+        # Normal clients cannot visit expired key.
+        assert_equal [r get foo1] {}
+        assert_equal [r ttl foo1] {-2}
+        assert_equal [r dbsize] 1
+
+        # Client can visit expired key when in import-source state.
+        assert_equal [r client import-source on] {OK}
+        assert_equal [r ttl foo1] {0}
+        assert_equal [r get foo1] {1}
+        assert_equal [r incr foo1] {2}
+        assert_equal [r randomkey] {foo1}
+        assert_equal [r scan 0 match * count 10000] {0 foo1}
+        assert_equal [r keys *] {foo1}
+
+        assert_equal [r client import-source off] {OK}
+        r config set import-mode no
+
+        # Verify all keys have expired
+        wait_for_condition 40 100 {
+            [r dbsize] eq 0
+        } else {
+            fail "Keys did not actively expire."
+        }
+    }
+
+    test {Negative ttl will not cause server to crash when import mode is on} {
+        r flushall
+        r config set import-mode yes
+        r set foo bar
+        r expireat foo -1
+        r set foo1 bar
+        r expireat foo1 -10000
+        assert_equal [r dbsize] 2
+        r config set import-mode no
+        wait_for_condition 30 100 {
+            [r dbsize] == 0
+        } else {
+            fail "key wasn't expired"
+        }
+    }
+
+    test {RESET clears the import-source flag} {
+        r config set import-mode yes
+        assert_equal [r client import-source on] {OK}
+        assert_match {*flags=I*} [r client list id [r client id]]
+
+        # RESET must make the connection resemble a fresh client, which
+        # includes dropping the import-source privilege.
+        r reset
+        assert_match {*flags=N*} [r client list id [r client id]]
+
+        r config set import-mode no
+    } {OK} {needs:reset}
+
+    test {RESET drops import-source expiration semantics} {
+        r flushall
+        r config set import-mode yes
+
+        r set foo1 1 PX 1
+        after 10
+
+        # While import-source is on, the expired key is visible.
+        assert_equal [r client import-source on] {OK}
+        assert_match {*flags=I*} [r client list id [r client id]]
+        assert_equal [r ttl foo1] {0}
+        assert_equal [r get foo1] {1}
+
+        # After RESET the connection must lose import-source semantics, so the
+        # logically-expired key looks missing again, exactly like a fresh client.
+        r reset
+        assert_match {*flags=N*} [r client list id [r client id]]
+        assert_equal [r get foo1] {}
+        assert_equal [r ttl foo1] {-2}
+
+        r config set import-mode no
+
+        # Verify all keys have expired (cleanup, mirrors the import-source tests).
+        wait_for_condition 40 100 {
+            [r dbsize] eq 0
+        } else {
+            fail "Keys did not actively expire."
+        }
+    } {} {needs:reset}
+
+    test {replicaKeysWithExpire memory leak verification and cleanup} {
+        # This test verifies the memory leak issue and cleanup mechanism for replicaKeysWithExpire
+        
+        # Set up a primary-replica relationship
+        start_server {tags {needs:repl external:skip}} {
+            # Set the outer layer server as primary
+            set primary [srv -1 client]
+            set primary_host [srv -1 host]
+            set primary_port [srv -1 port]
+            # Set this inner layer server as replica
+            set replica [srv 0 client]
+            set replica_host [srv 0 host]
+            set replica_port [srv 0 port]
+            
+            $replica replicaof $primary_host $primary_port
+            
+            # Wait for replication to sync
+            wait_for_sync $replica
+            
+            # FAILOVER TO is rejected until the primary sees the replica as online
+            wait_replica_online $primary
+
+            # Enable writable replica mode
+            $replica config set replica-read-only no
+            
+            # Disable the cleanup via debug command to simulate the memory leak scenario
+            $replica debug set-active-expire 0
+            
+            # Write a batch of keys with expiration directly to the replica
+            $replica flushall
+            set key_count 10
+            for {set i 0} {$i < $key_count} {incr i} {
+                $replica set "expire_key_$i" "value_from_replica_$i"
+                $replica expire "expire_key_$i" 1
+            }
+            
+            # Check the initial replicaKeysWithExpire count via info command
+            set replica_count_before [s 0 slave_expires_tracked_keys]
+            assert {$replica_count_before > 0}
+            
+            # Now perform failover from primary to this replica
+            $primary failover to $replica_host $replica_port
+            
+            # Verify the failover completed and this server is now primary
+            wait_for_condition 50 100 {
+                [s -1 master_failover_state] == "no-failover"
+            } else {
+                fail "Failover from primary to replica did not finish"
+            }
+            
+            # Verify that the count is the same - this demonstrates the memory leak
+            set primary_count_before_cleanup [s 0 slave_expires_tracked_keys]
+            assert {$primary_count_before_cleanup == $replica_count_before} 
+            
+            # Now enable the cleanup via debug command
+            $replica debug set-active-expire 1
+
+            # Check the replicaKeysWithExpire count after cleanup - should be 0
+            wait_for_condition 50 100 {
+                [s 0 slave_expires_tracked_keys] eq "0"
+            } else {
+                fail "Count should be 0 after cleanup"
+            }
+            
+            # Clean up
+            $replica flushall
+            assert_equal [$replica dbsize] 0
+        }
+    }
+}
+
+start_server {tags {expire} overrides {hz 100}} {
+    test {Active expiration triggers hashtable shrink} {
+        r debug SET-ACTIVE-EXPIRE 0
+        set persistent_keys 5
+        set volatile_keys 100
+        set total_keys [expr $persistent_keys + $volatile_keys]
+
+        for {set i 0} {$i < $persistent_keys} {incr i} {
+            r set "key_$i" "value_$i"
+        }
+        for {set i 0} {$i < $volatile_keys} {incr i} {
+            r psetex "expire_key_${i}" 100 "expire_value_${i}"
+        }
+        set table_size_before_expire [main_hash_table_size]
+
+        # Verify keys are set
+        assert_equal $total_keys [r dbsize]
+
+        # Wait for active expiration
+        r debug SET-ACTIVE-EXPIRE 1
+        wait_for_condition 100 50 {
+            [r dbsize] eq $persistent_keys
+        } else {
+            fail "Keys not expired"
+        }
+
+        # Wait for the table to shrink and active rehashing finish
+        wait_for_condition 100 50 {
+            [main_hash_table_size] < $table_size_before_expire
+        } else {
+            puts [r debug htstats 9]
+            fail "Table didn't shrink"
+        }
+
+        # Verify server is still responsive
+        assert_equal [r ping] {PONG}
     } {} {needs:debug}
 }
 
@@ -847,7 +1227,7 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
 
         # hashslot(foo) is 12182
         # fill data across different slots with expiration
-        for {set j 1} {$j <= 100} {incr j} {
+        for {set j 1} {$j <= 1000} {incr j} {
             r psetex "{foo}$j" 500 a
         }
         # hashslot(key) is 12539
@@ -858,7 +1238,7 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
         r debug dict-resizing 0
 
         # delete data to have lot's (99%) of empty buckets (slot 12182 should be skipped)
-        for {set j 1} {$j <= 99} {incr j} {
+        for {set j 1} {$j <= 999} {incr j} {
             r del "{foo}$j"
         }
 
@@ -883,8 +1263,17 @@ start_cluster 1 0 {tags {"expire external:skip cluster"}} {
         # Enable resizing
         r debug dict-resizing 1
 
+        # Wait for ongoing rehashing to complete, if any
+        wait_for_condition 100 50 {
+            [dict get [r memory stats] db.dict.rehashing.count] == 0
+        } else {
+            fail "Active rehashing didn't finish"
+        }
+
         # put some data into slot 12182 and trigger the resize
+        # by deleting it to trigger shrink
         r psetex "{foo}0" 500 a
+        r del "{foo}0"
 
         # Verify all keys have expired
         wait_for_condition 400 100 {

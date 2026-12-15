@@ -21,6 +21,130 @@ start_server {tags {"multi"}} {
         list $v1 $v2 $v3
     } {QUEUED QUEUED {{a b c} PONG}}
 
+    test {EXEC conditions} {
+        r del condition{t} destination{t}
+        r set condition{t} value
+
+        r multi
+        r set destination{t} committed
+        set committed [r exec ifeq condition{t} value ifne condition{t} other xx condition{t} nx missing{t}]
+
+        r multi
+        r set destination{t} not-committed
+        set ifeq_failed [r exec ifeq condition{t} other]
+
+        r multi
+        r set destination{t} not-committed
+        set ifne_failed [r exec ifne condition{t} value]
+
+        r multi
+        r set destination{t} not-committed
+        set nx_failed [r exec nx condition{t}]
+
+        r multi
+        r set destination{t} not-committed
+        set xx_failed [r exec xx missing{t}]
+
+        list $committed $ifeq_failed $ifne_failed $nx_failed $xx_failed [r get destination{t}]
+    } {OK {} {} {} {} committed}
+
+    test {EXEC conditions past the static key buffer report the real keys} {
+        # getKeysPrepareResult() grows out of keysbuf at MAX_KEYS_BUFFER (256),
+        # and copies result->numkeys entries when it does.
+        set conds {}
+        for {set i 0} {$i < 300} {incr i} {
+            lappend conds IFEQ key:$i val:$i
+        }
+        set keys [r command getkeys EXEC {*}$conds]
+        assert_equal 300 [llength $keys]
+        assert_equal key:0 [lindex $keys 0]
+        assert_equal key:255 [lindex $keys 255]
+        assert_equal key:299 [lindex $keys 299]
+        r ping
+    } {PONG}
+
+    test {EXEC IFNE matches a missing key} {
+        r del condition{t} destination{t}
+        r multi
+        r set destination{t} committed
+        list [r exec ifne condition{t} value] [r get destination{t}]
+    } {OK committed}
+
+    test {EXEC NX lazy-deletes expired condition key on primary} {
+        r flushdb
+        r debug set-active-expire 0
+        r psetex expired_cond{t} 10 old_val
+        after 50
+        # The expired condition key remains in the dictionary while active expiration is off.
+        assert_equal 1 [r dbsize]
+        r multi
+        r set destination{t} committed
+        assert_equal {OK} [r exec nx expired_cond{t}]
+        assert_equal {committed} [r get destination{t}]
+        # The condition key was lazy-deleted; only destination{t} remains.
+        assert_equal 1 [r dbsize]
+        r debug set-active-expire 1
+    } {OK} {needs:debug}
+
+    test {EXEC string comparisons return WRONGTYPE for non-string keys} {
+        r del condition{t} destination{t}
+        r lpush condition{t} value
+        r multi
+        r set destination{t} not-committed
+        assert_error {EXECABORT*WRONGTYPE*} {r exec ifeq condition{t} value}
+        r multi
+        r set destination{t} not-committed
+        assert_error {EXECABORT*WRONGTYPE*} {r exec ifne condition{t} value}
+        assert_equal {} [r get destination{t}]
+    }
+
+    test {EXEC condition syntax errors abort the transaction} {
+        r del condition{t} destination{t}
+        r set condition{t} value
+        r multi
+        r set destination{t} committed
+        assert_error {EXECABORT*invalid check condition syntax*} {r exec ifeq condition{t}}
+        list [r ping] [r get destination{t}]
+    } {PONG {}}
+
+    test {EXEC condition syntax error logs to MONITOR only once} {
+        set rd [valkey_deferring_client]
+        $rd monitor
+        assert_match {*OK*} [$rd read]
+        r multi
+        r set destination{t} committed
+        assert_error {EXECABORT*invalid check condition syntax*} {r exec ifeq condition{t}}
+        r ping
+        set m1 [$rd read]
+        set m2 [$rd read]
+        set m3 [$rd read]
+        $rd close
+        assert_match {*"multi"*} $m1
+        assert_match {*"exec" "ifeq"*} $m2
+        assert_match {*"ping"*} $m3
+    }
+
+    test {EXEC skips conditions when WATCH already aborted the transaction} {
+        r del watched{t} condition{t} destination{t}
+        r set watched{t} value
+        r lpush condition{t} value
+        r watch watched{t}
+        r set watched{t} changed
+        r multi
+        r set destination{t} should-not-execute
+        list [r exec ifeq condition{t} value] [r get destination{t}]
+    } {{} {}}
+
+    test {EXEC skips conditions when queueing already aborted the transaction} {
+        r del condition{t} destination{t}
+        r lpush condition{t} value
+        r multi
+        catch {r non-existing-command}
+        r set destination{t} should-not-execute
+        assert_error {EXECABORT*} {r exec ifeq condition{t} value}
+        assert_equal {} [r get destination{t}]
+    }
+
     test {DISCARD} {
         r del mylist
         r rpush mylist a
@@ -34,12 +158,10 @@ start_server {tags {"multi"}} {
     } {QUEUED OK {a b c}}
 
     test {Nested MULTI are not allowed} {
-        set err {}
         r multi
-        catch {[r multi]} err
-        r exec
-        set _ $err
-    } {*ERR MULTI*}
+        assert_error "ERR Command 'multi' not allowed inside a transaction*" {r multi}
+        assert_error "EXECABORT*" {r exec}
+    }
 
     test {MULTI where commands alter argc/argv} {
         r sadd myset a
@@ -49,12 +171,10 @@ start_server {tags {"multi"}} {
     } {a 0}
 
     test {WATCH inside MULTI is not allowed} {
-        set err {}
         r multi
-        catch {[r watch x]} err
-        r exec
-        set _ $err
-    } {*ERR WATCH*}
+        assert_error "ERR Command 'watch' not allowed inside a transaction*" {r watch x}
+        assert_error "EXECABORT*" {r exec}
+    }
 
     test {EXEC fails if there are errors while queueing commands #1} {
         r del foo1{t} foo2{t}
@@ -274,7 +394,7 @@ start_server {tags {"multi"}} {
         r multi
         r ping
         r exec
-    } {} {singledb:skip}
+    } {} {cluster:skip}
 
     test {SWAPDB is able to touch the watched keys that do not exist} {
         r flushall
@@ -286,7 +406,7 @@ start_server {tags {"multi"}} {
         r multi
         r ping
         r exec
-    } {} {singledb:skip}
+    } {} {singledb:skip cluster:skip}
 
     test {SWAPDB does not touch watched stale keys} {
         r flushall
@@ -300,7 +420,7 @@ start_server {tags {"multi"}} {
         r ping
         assert_equal {PONG} [r exec]
         r debug set-active-expire 1
-    } {OK} {singledb:skip needs:debug}
+    } {OK} {singledb:skip cluster:skip needs:debug}
 
     test {SWAPDB does not touch non-existing key replaced with stale key} {
         r flushall
@@ -315,7 +435,7 @@ start_server {tags {"multi"}} {
         r ping
         assert_equal {PONG} [r exec]
         r debug set-active-expire 1
-    } {OK} {singledb:skip needs:debug}
+    } {OK} {singledb:skip cluster:skip needs:debug}
 
     test {SWAPDB does not touch stale key replaced with another stale key} {
         r flushall
@@ -332,7 +452,7 @@ start_server {tags {"multi"}} {
         r ping
         assert_equal {PONG} [r exec]
         r debug set-active-expire 1
-    } {OK} {singledb:skip needs:debug}
+    } {OK} {singledb:skip cluster:skip needs:debug}
 
     test {WATCH is able to remember the DB a key belongs to} {
         r select 5
@@ -373,6 +493,66 @@ start_server {tags {"multi"}} {
         r ping
         r exec
     } {}
+
+    test {WATCH same key multiple times should be fine} {
+        r set x 10
+        r watch x
+        r watch x x
+        r watch x x x
+        assert_equal 1 [get_field_in_client_info [r client info] "watch"]
+        r multi
+        r incr x
+        r exec
+        assert_equal {11} [r get x]
+        assert_equal 0 [get_field_in_client_info [r client info] "watch"]
+    }
+
+    test {WATCH same key name in different DBs} {
+        set rd0 [valkey_client]
+        set rd1 [valkey_client]
+
+        # Set up two keys with the same name in different DBs
+        r select 0
+        r set key value
+        r select 1
+        r set key value
+
+        # rd0 and rd1 are watching the same key in different DBs
+        $rd0 select 0
+        $rd0 watch key
+        $rd0 multi
+        $rd1 select 1
+        $rd1 watch key
+        $rd1 multi
+
+        # Modify key in DB 0, should only affect DB 0's watch, that is, only affect rd0
+        r select 0
+        r set key modified
+
+        # Transaction should fail because key in DB 0 was touched
+        $rd0 set key new_value
+        assert_equal {} [$rd0 exec]
+
+        # Transaction should succeed because key in DB 1 was not touched
+        $rd1 set key new_value
+        assert_equal {OK} [$rd1 exec]
+
+        $rd0 close
+        $rd1 close
+    } {0} {singledb:skip}
+
+    test {WATCH with large number of keys} {
+        set elements {}
+        for {set i 0} {$i < 50000} {incr i} {
+            lappend elements key{t}-$i
+        }
+        r watch {*}$elements
+        r watch {*}$elements
+        assert_equal 50000 [get_field_in_client_info [r client info] "watch"]
+
+        r unwatch
+        assert_equal 0 [get_field_in_client_info [r client info] "watch"]
+    }
 
     test {DISCARD should clear the WATCH dirty flag on the client} {
         r watch x
@@ -519,6 +699,7 @@ start_server {tags {"multi"}} {
             {select *}
             {set foo bar}
         }
+        close_replication_stream $repl
         r replicaof no one
     } {OK} {needs:repl cluster:skip}
 
@@ -660,7 +841,7 @@ start_server {tags {"multi"}} {
         # check that GET and PING are disallowed on stale replica, even if the replica becomes stale only after queuing.
         r multi
         r get xx
-        $r1 replicaof localhsot 0
+        $r1 replicaof localhost_ 0
         catch {r exec} e
         assert_match {*EXECABORT*MASTERDOWN*} $e
 
@@ -669,7 +850,7 @@ start_server {tags {"multi"}} {
 
         r multi
         r ping
-        $r1 replicaof localhsot 0
+        $r1 replicaof localhost_ 0
         catch {r exec} e
         assert_match {*EXECABORT*MASTERDOWN*} $e
 
@@ -810,7 +991,7 @@ start_server {tags {"multi"}} {
             r XADD mystream * foo3 bar3
             r XGROUP CREATE mystream mygroup 0
 
-            # make sure the XCALIM (propagated by XREADGROUP) is indeed inside MULTI/EXEC
+            # make sure the XCLAIM (propagated by XREADGROUP) is indeed inside MULTI/EXEC
             r multi
             r XREADGROUP GROUP mygroup consumer1 COUNT 2 STREAMS mystream ">"
             r XREADGROUP GROUP mygroup consumer1 STREAMS mystream ">"
@@ -839,12 +1020,11 @@ start_server {tags {"multi"}} {
             r del foo
             r multi
             r set foo bar
-            catch {r $cmd} e1
-            catch {r exec} e2
-            assert_match {*Command not allowed inside a transaction*} $e1
-            assert_match {EXECABORT*} $e2
-            r get foo
-        } {}
+            set cmd_lower [string tolower $cmd]
+            assert_error "ERR Command '$cmd_lower' not allowed inside a transaction*" {r $cmd}
+            assert_error "EXECABORT Transaction discarded because of previous errors*" {r exec}
+            assert_equal [r get foo] {}
+        }
     }
 
     test "MULTI with BGREWRITEAOF" {
@@ -903,7 +1083,68 @@ start_server {tags {"multi"}} {
         r watch b{t} a{t}
         r flushall
         r ping
+        r unwatch
      }
+
+    test {MULTI is rejected when CLIENT REPLY is ON/OFF/SKIP} {
+        r multi
+        assert_error "ERR Command 'client|reply' not allowed inside a transaction" {r client reply on}
+        assert_error "EXECABORT *" {r exec}
+
+        r multi
+        assert_error "ERR Command 'client|reply' not allowed inside a transaction" {r client reply skip}
+        assert_error "EXECABORT *" {r exec}
+
+        r multi
+        assert_error "ERR Command 'client|reply' not allowed inside a transaction" {r client reply off}
+        assert_error "EXECABORT *" {r exec}
+
+        r client reply on
+    }
+
+    test "CLIENT REPLY OFF/SKIP: multi command" {
+        set rd [valkey_deferring_client]
+
+        # Turning the reply off
+        $rd client reply off
+
+        $rd multi
+        # These replies were skipped.
+        $rd ping pong2
+        $rd ping pong3
+        $rd exec
+
+        $rd client reply on
+        $rd ping
+        assert_equal {OK} [$rd read]
+        assert_equal {PONG} [$rd read]
+
+        $rd client reply skip
+
+        # Just this command was skipped
+        $rd multi
+
+        $rd ping pong2
+        $rd ping pong3
+        $rd exec
+        assert_equal {QUEUED} [$rd read]
+        assert_equal {QUEUED} [$rd read]
+        assert_equal {pong2 pong3} [$rd read]
+
+        $rd client reply on
+        $rd ping
+        assert_equal {OK} [$rd read]
+        assert_equal {PONG} [$rd read]
+
+        $rd close
+    }
+
+    test "AUTH errored inside MULTI will add the reply" {
+        r config set requirepass ""
+        r multi
+        r auth no-user foobar
+        assert_error {WRONGPASS invalid username-password pair or user is disabled.} {r exec}
+    }
 }
 
 start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} appendfsync always} tags {external:skip}} {
@@ -922,4 +1163,74 @@ start_server {overrides {appendonly {yes} appendfilename {appendonly.aof} append
         }
         r get foo
     } {}
+}
+
+start_cluster 1 0 {tags {"external:skip cluster"}} {
+    test "Regression test for multi-exec with RANDOMKEY accessing the wrong per-slot dictionary" {
+        R 0 SETEX FOO 10000 BAR
+        R 0 SETEX FIZZ 10000 BUZZ
+
+        R 0 MULTI
+        R 0 DEL FOO
+        R 0 RANDOMKEY
+        assert_equal [R 0 EXEC] {1 FIZZ}
+    }
+}
+
+start_cluster 1 0 {tags {"external:skip cluster needs:debug"} overrides {appendonly yes}} {
+    test "Regression test for #2995: MULTI/EXEC with different slot keys should not duplicate on AOF reload" {
+        R 0 SET k0 a
+        R 0 BGREWRITEAOF
+        waitForBgrewriteaof [srv 0 client]
+
+        R 0 SET k1 b
+        R 0 MULTI
+        R 0 SET k0 c
+        R 0 APPEND k0 d
+        assert_equal [R 0 EXEC] {OK 2}
+
+        R 0 DEBUG LOADAOF
+
+        assert_equal [llength [R 0 KEYS *]] 2
+        assert_equal [R 0 GET k0] "cd"
+        assert_equal [R 0 GET k1] "b"
+    }
+}
+
+start_server {tags {"multi repl external:skip"}} {
+    set primary [srv 0 client]
+    start_server {} {
+        set replica [srv 0 client]
+        $replica replicaof [srv -1 host] [srv -1 port]
+        wait_for_sync $replica
+
+        test {Replica dirties every client WATCHing an expired key the primary overwrote} {
+            $primary set x v1 px 2000
+            wait_for_ofs_sync $primary $replica
+
+            # Hold back the primary's write until the key has expired on the replica.
+            $replica client pause 100000 write
+            test_defer {$replica client unpause}
+            $primary set x v2
+            assert_equal 0 [s -1 expired_keys]
+            wait_for_condition 150 20 {[$replica exists x] == 0} else {
+                fail "x did not expire on the replica"
+            }
+
+            set rd1 [valkey_client]
+            set rd2 [valkey_client]
+            $rd1 watch x
+            $rd2 watch x
+            $replica client unpause
+            wait_for_ofs_sync $primary $replica
+
+            $rd1 multi
+            $rd1 get x
+            $rd2 multi
+            $rd2 get x
+            assert_equal {{} {}} [list [$rd1 exec] [$rd2 exec]]
+            $rd1 close
+            $rd2 close
+        }
+    }
 }

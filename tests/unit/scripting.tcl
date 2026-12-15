@@ -101,6 +101,12 @@ start_server {tags {"scripting"}} {
         r get x
     } {}
 
+    test {EVAL - Return or raise error table with a metatable that raises error} {
+        catch {run_script {return setmetatable({err='x'}, {__index=function() error('boom') end})} 0}
+        catch {run_script {error(setmetatable({}, {__index=function() error('boom') end}))} 0}
+        r ping
+    } {PONG}
+
     test {EVAL - Lua integer -> Redis protocol type conversion} {
         run_script {return 100.5} 0
     } {100}
@@ -295,7 +301,7 @@ start_server {tags {"scripting"}} {
 
     test {EVAL - Scripts do not block on waitaof} {
         run_script {return redis.pcall('waitaof','0','1','0')} 0
-    } {0 0}
+    } {* 0}
 
     test {EVAL - Scripts do not block on XREAD with BLOCK option} {
         r del s
@@ -368,12 +374,6 @@ start_server {tags {"scripting"}} {
         set e
     } {*against a key*}
 
-    test {EVAL - JSON string encoding a string larger than 2GB} {
-        run_script {
-            local s = string.rep("a", 1024 * 1024 * 1024)
-            return #cjson.encode(s..s..s)
-        } 0
-    } {3221225474} {large-memory} ;# length includes two double quotes at both ends
 
     test {EVAL - JSON numeric decoding} {
         # We must return the table as a string because otherwise
@@ -618,13 +618,123 @@ start_server {tags {"scripting"}} {
         assert_error {NOSCRIPT*} {r evalsha fd758d1589d044dd850a6f05d52f2eefd27f033f 1 mykey}
     }
 
+
+    test {EVAL - Test table unpack with invalid indexes} {
+        catch {r eval { return {unpack({1,2,3}, -2, 2147483647)} } 0} e
+        assert_match {*too many results to unpack*} $e
+        catch {r eval { return {unpack({1,2,3}, 0, 2147483647)} } 0} e
+        assert_match {*too many results to unpack*} $e
+        catch {r eval { return {unpack({1,2,3}, -2147483648, -2)} } 0} e
+        assert_match {*too many results to unpack*} $e
+        set res [r eval { return {unpack({1,2,3}, -1, -2)} } 0]
+        assert_match {} $res
+        set res [r eval { return {unpack({1,2,3}, 1, -1)} } 0]
+        assert_match {} $res
+
+        # unpack with range -1 to 5, verify nil indexes
+        set res [r eval {
+             local function unpack_to_list(t, i, j)
+               local n, v = select('#', unpack(t, i, j)), {unpack(t, i, j)}
+               for i = 1, n do v[i] = v[i] or '_NIL_' end
+               v.n = n
+               return v
+             end
+
+            return unpack_to_list({1,2,3}, -1, 5)
+        } 0]
+        assert_match {_NIL_ _NIL_ 1 2 3 _NIL_ _NIL_} $res
+
+        # unpack with negative range, verify nil indexes
+        set res [r eval {
+             local function unpack_to_list(t, i, j)
+               local n, v = select('#', unpack(t, i, j)), {unpack(t, i, j)}
+               for i = 1, n do v[i] = v[i] or '_NIL_' end
+               v.n = n
+               return v
+             end
+
+            return unpack_to_list({1,2,3}, -2147483648, -2147483646)
+        } 0]
+        assert_match {_NIL_ _NIL_ _NIL_} $res
+    } {}
+
+    test "Try trick readonly table on basic types metatable" {
+        # Run the following scripts for basic types. Either getmetatable()
+        # should return nil or the metatable must be readonly.
+        set scripts {
+            {getmetatable(nil).__index = function() return 1 end}
+            {getmetatable('').__index = function() return 1 end}
+            {getmetatable(123.222).__index = function() return 1 end}
+            {getmetatable(true).__index = function() return 1 end}
+            {getmetatable(function() return 1 end).__index = function() return 1 end}
+            {getmetatable(coroutine.create(function() return 1 end)).__index = function() return 1 end}
+        }
+
+        foreach code $scripts {
+            catch {r eval $code 0} e
+            assert {
+                [string match "*attempt to index a nil value*" $e] ||
+                [string match "*Attempt to modify a readonly table*" $e]
+            }
+        }
+    }
+
+    test {Dynamic reset of lua engine with insecure API config change} {
+        # Ensure insecure API is not available by default
+        assert_error {*Script attempted to access nonexistent global variable 'getfenv'*} {
+            r eval "return getfenv()" 0
+        }
+
+        # Verify that enabling the config `lua-enable-insecure-api` allows insecure API access
+        r config set lua-enable-insecure-api yes
+        assert_equal {} [r eval "return getfenv()" 0]
+
+        r config set lua-enable-insecure-api no
+        assert_error {*Script attempted to access nonexistent global variable 'getfenv'*} {
+            r eval "return getfenv()" 0
+        }
+    } {} {external:skip}
+
+    start_server {tags {"scripting external:skip"} overrides {lua-enable-insecure-api yes}} {
+        test {Dynamic reset of lua engine with insecure API config change - default yes} {
+            # Ensure insecure API is available by default
+            assert_equal {} [r eval "return getfenv()" 0]
+
+            # Verify that disabling the config `lua-enable-insecure-api` disallows insecure API access
+            r config set lua-enable-insecure-api no
+            assert_error {*Script attempted to access nonexistent global variable 'getfenv'*} {
+                r eval "return getfenv()" 0
+            }
+
+            r config set lua-enable-insecure-api yes
+            assert_equal {} [r eval "return getfenv()" 0]
+        }
+    }
+
+    start_server {tags {"scripting external:skip"} config {default.conf} overrides {lua-enable-insecure-api no} args {--lua-enable-insecure-api yes}} {
+        test {Dynamic reset of lua engine with insecure API config change - command line yes} {
+            # Ensure insecure API is available by default
+            assert_equal {} [r eval "return getfenv()" 0]
+
+            # Verify that disabling the config `lua-enable-insecure-api` disallows insecure API access
+            r config set lua-enable-insecure-api no
+            assert_error {*Script attempted to access nonexistent global variable 'getfenv'*} {
+                r eval "return getfenv()" 0
+            }
+
+            r config set lua-enable-insecure-api yes
+            assert_equal {} [r eval "return getfenv()" 0]
+        }
+    }
+
     test {SCRIPTING FLUSH ASYNC} {
+        r script flush sync
         for {set j 0} {$j < 100} {incr j} {
             r script load "return $j"
         }
-        assert { [string match "*number_of_cached_scripts:100*" [r info Memory]] }
+        assert_match "*number_of_cached_scripts:100*" [r info Memory]
         r script flush async
-        assert { [string match "*number_of_cached_scripts:0*" [r info Memory]] }
+        assert_match "*number_of_cached_scripts:0*" [r info Memory]
     }
 
     test {SCRIPT EXISTS - can detect already defined scripts?} {
@@ -637,6 +747,21 @@ start_server {tags {"scripting"}} {
             [r script load "return 'loaded'"] \
             [r evalsha b534286061d4b9e4026607613b95c06c06015ae8 0]
     } {b534286061d4b9e4026607613b95c06c06015ae8 loaded}
+
+    test {SCRIPT SHOW - is able to dump scripts from the scripting cache} {
+        r script load "return 'dump'"
+        r script show 4f5a49d7b18244a3b100d159b78b51474e23e081
+    } {return 'dump'}
+
+    test {SCRIPT SHOW - wrong sha1 length or invalid sha1 char return noscript error} {
+        assert_error {NOSCRIPT*} {r script show b534286061d4b06c06015ae8}
+        assert_error {NOSCRIPT*} {r script show AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA}
+    }
+
+    test {SCRIPT SHOW - script not exist return noscript error} {
+        r script flush
+        assert_error {NOSCRIPT*} {r script show 4f5a49d7b18244a3b100d159b78b51474e23e081}
+    }
 
     test "SORT is normally not alpha re-ordered for the scripting engine" {
         r del myset
@@ -717,6 +842,12 @@ start_server {tags {"scripting"}} {
         catch {run_script {a=10} 0} e
         set e
     } {ERR *Attempt to modify a readonly table*}
+
+    test {lua bit.tohex bug} {
+        set res [run_script {return bit.tohex(65535, -2147483648)} 0]
+        r ping
+        set res
+    } {0000FFFF}
 
     test {Test an example script DECR_IF_GT} {
         set decr_if_gt {
@@ -844,7 +975,7 @@ start_server {tags {"scripting"}} {
         # still this test isn't able to trigger the issue, but we keep it anyway.
         start_server {tags {"scripting"}} {
             set repl [attach_to_replication_stream]
-            # a command with 5 argsument
+            # a command with 5 arguments
             r eval {redis.call('hmget', KEYS[1], 1, 2, 3)} 1 key
             # then a command with 3 that is replicated as one with 4
             r eval {redis.call('incrbyfloat', KEYS[1], 1)} 1 key
@@ -899,6 +1030,45 @@ start_server {tags {"scripting"}} {
         assert_error "ERR Wrong number of args calling command from script*" {run_script "redis.call('set','invalid')" 0}
         assert_error "ERR Wrong number of args calling command from script*" {run_script "redis.call('incr')" 0}
     }
+
+    test {Lua-emitted errors carry the ERR prefix (issue #3663)} {
+        # All errors raised from the Lua engine should be tagged with an
+        # error code so clients that switch on `-ERR ...` keep working.
+        # redis.call() bubbles the error up as the reply; pcall variants
+        # surface it as an err-table string starting with the error code.
+        assert_error "ERR Please specify at least one argument*" {
+            run_script "return redis.call()" 0
+        }
+        assert_match "ERR RESP version must be 2 or 3.*" \
+            [run_script "local ok, err = pcall(redis.setresp, 4); return err" 0]
+        assert_match "ERR *server.log() requires two arguments or more.*" \
+            [run_script "local ok, err = pcall(redis.log, 1); return err" 0]
+        assert_match "ERR Invalid log level.*" \
+            [run_script "local ok, err = pcall(redis.log, 10, 'msg'); return err" 0]
+        assert_match "ERR *server.set_repl() requires one argument.*" \
+            [run_script "local ok, err = pcall(redis.set_repl); return err" 0]
+
+        # Errors that already carry their own code (e.g. WRONGTYPE) must not
+        # be wrapped with a second "ERR " prefix. Set a string and call a
+        # hash command on it through Lua; the error should keep its code.
+        r set scriptkey:wt "string"
+        assert_error "WRONGTYPE *" {
+            run_script "return redis.call('HGET','scriptkey:wt','f')" 1 scriptkey:wt
+        }
+        r del scriptkey:wt
+    }
+
+    test {server.log() keeps a multi-line message in one log record} {
+        set loglines [count_log_lines 0]
+        run_script {redis.log(redis.LOG_WARNING, 'before\r\nafter')} 0
+        verify_log_message 0 "*<lua> before  after*" $loglines
+    } {} {external:skip}
+
+    test {server.log() skips a first argument that is not a string} {
+        set loglines [count_log_lines 0]
+        run_script {redis.log(redis.LOG_WARNING, {}, 'after-skipped-arg')} 0
+        verify_log_message 0 "*<lua>  after-skipped-arg*" $loglines
+    } {} {external:skip}
 
     test {Correct handling of reused argv (issue #1939)} {
         run_script {
@@ -1000,11 +1170,11 @@ start_server {tags {"scripting"}} {
              return redis.call("EXISTS", "key")
         } 1 key] 0
     }
-    
+
     test "Script ACL check" {
         r acl setuser bob on {>123} {+@scripting} {+set} {~x*}
         assert_equal [r auth bob 123] {OK}
-        
+
         # Check permission granted
         assert_equal [run_script {
             return redis.acl_check_cmd('set','xx',1)
@@ -1014,7 +1184,7 @@ start_server {tags {"scripting"}} {
         assert_equal [run_script {
             return redis.acl_check_cmd('hset','xx','f',1)
         } 1 xx] {}
-        
+
         # Check permission denied unauthorised key
         # Note: we don't pass the "yy" key as an argument to the script so key acl checks won't block the script
         assert_equal [run_script {
@@ -1134,10 +1304,74 @@ start_server {tags {"scripting"}} {
     } {*Script attempted to access nonexistent global variable 'print'*}
 }
 
+start_server {tags {"scripting external:skip large-memory"}} {
+    test {EVAL - JSON string encoding a string larger than 2GB} {
+        run_script {
+            local s = string.rep("a", 750 * 1024 * 1024)
+            return #cjson.encode(s..s..s)
+        } 0
+    } {2359296002} ;# length includes two double quotes at both ends
+}
+
+start_server {tags {"scripting external:skip large-memory"}} {
+    test {EVAL - server.error_reply with a string larger than 2GB} {
+        # The formatted "-<msg>" error is longer than INT_MAX, which vsnprintf() rejects.
+        # With jemalloc, the short error_reply() leaves "-PRIME" in the allocation that a failed
+        # vsnprintf() would hand back unwritten, so the bug yields "ERR PRIME", not "ERR ".
+        run_script {
+            local s = string.rep("a", 1024 * 1024)
+            for i=1,9 do s = s .. s end
+            s = s .. s .. s .. s
+            server.error_reply("-PRIME")
+            return {#s, server.error_reply(s)["err"]}
+        } 0
+    } {2147483648 {ERR }}
+}
+
+start_server {tags {"scripting external:skip large-memory"}} {
+    test {EVAL - Test long escape sequences for strings} {
+        r eval {
+            -- Generate 1gb '==...==' separator
+            local s = string.rep('=', 1024 * 1024)
+            local t = {} for i=1,1024 do t[i] = s end
+            local sep = table.concat(t)
+            collectgarbage('collect')
+
+            local code = table.concat({'return [',sep,'[x]',sep,']'})
+            collectgarbage('collect')
+
+            -- Load the code and run it. Script will return the string length.
+            -- Escape sequence: [=....=[ to ]=...=] will be ignored
+            -- Actual string is a single character: 'x'. Script will return 1
+            local func = loadstring(code)
+            return #func()
+        } 0
+    } {1}
+}
+
+start_server {tags {"scripting external:skip large-memory"}} {
+    test {EVAL - Lua can parse string with too many new lines} {
+        # Create a long string consisting only of newline characters. When Lua
+        # fails to parse a string, it typically includes a snippet like
+        # "... near ..." in the error message to indicate the last recognizable
+        # token. In this test, since the input contains only newlines, there
+        # should be no identifiable token, so the error message should contain
+        # only the actual error, without a near clause.
+
+        r eval {
+           local s = string.rep('\n', 1024 * 1024)
+           local t = {} for i=1,2048 do t[#t+1] = s end
+           local lines = table.concat(t)
+           local fn, err = loadstring(lines)
+           return err
+        } 0
+    } {*chunk has too many lines}
+}
+
 # Start a new server since the last test in this stanza will kill the
 # instance at all.
 start_server {tags {"scripting"}} {
-    test {Timedout read-only scripts can be killed by SCRIPT KILL} {
+    test {Timed out read-only scripts can be killed by SCRIPT KILL} {
         set rd [valkey_deferring_client]
         r config set lua-time-limit 10
         run_script_on_connection $rd {while true do end} 0
@@ -1150,7 +1384,7 @@ start_server {tags {"scripting"}} {
         $rd close
     }
 
-    test {Timedout read-only scripts can be killed by SCRIPT KILL even when use pcall} {
+    test {Timed out read-only scripts can be killed by SCRIPT KILL even when use pcall} {
         set rd [valkey_deferring_client]
         r config set lua-time-limit 10
         run_script_on_connection $rd {local f = function() while 1 do redis.call('ping') end end while 1 do pcall(f) end} 0
@@ -1178,11 +1412,63 @@ start_server {tags {"scripting"}} {
         assert_match {*killed by user*} $res
     }
 
-    test {Timedout script does not cause a false dead client} {
+    test {Timed out read-only scripts can be killed by SCRIPT KILL even when use nested coroutines} {
+        set rd [valkey_deferring_client]
+        r config set lua-time-limit 10
+        run_script_on_connection $rd {
+            local function spin() while true do end end
+            local function mid() while true do coroutine.resume(coroutine.create(spin)) end end
+            while true do coroutine.resume(coroutine.create(mid)) end
+        } 0
+
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+        assert_match {BUSY*} $e
+
+        kill_script
+
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 0
+        } else {
+            fail "Can't wait for script to be killed"
+        }
+        assert_equal [r ping] "PONG"
+
+        catch {$rd read} res
+        $rd close
+
+        assert_match {*killed by user*} $res
+    }
+
+    test {Timed out scripts are detected even when each coroutine runs briefly} {
+        set rd [valkey_deferring_client]
+        r config set lua-time-limit 10
+        run_script_on_connection $rd {
+            local function spin() for i=1,10000 do end end
+            local function mid() for i=1,50 do coroutine.resume(coroutine.create(spin)) end end
+            for i=1,50 do coroutine.resume(coroutine.create(mid)) end
+        } 0
+
+        # The script only runs for a moment, so poll often.
+        wait_for_condition 500 10 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+        assert_match {BUSY*} $e
+
+        $rd read
+        $rd close
+    }
+
+    test {Timed out script does not cause a false dead client} {
         set rd [valkey_deferring_client]
         r config set lua-time-limit 10
 
-        # senging (in a pipeline):
+        # sending (in a pipeline):
         # 1. eval "while 1 do redis.call('ping') end" 0
         # 2. ping
         if {$is_eval == 1} {
@@ -1226,13 +1512,13 @@ start_server {tags {"scripting"}} {
         $rd close
     }
 
-    test {Timedout script link is still usable after Lua returns} {
+    test {Timed out script link is still usable after Lua returns} {
         r config set lua-time-limit 10
         run_script {for i=1,100000 do redis.call('ping') end return 'ok'} 0
         r ping
     } {PONG}
 
-    test {Timedout scripts and unblocked command} {
+    test {Timed out scripts and unblocked command} {
         # make sure a command that's allowed during BUSY doesn't trigger an unblocked command
 
         # enable AOF to also expose an assertion if the bug would happen
@@ -1276,10 +1562,11 @@ start_server {tags {"scripting"}} {
         $rd close
         $rd2 close
         $r3 close
+        r config set appendonly no
         r DEBUG set-disable-deny-scripts 0
     } {OK} {external:skip needs:debug}
 
-    test {Timedout scripts that modified data can't be killed by SCRIPT KILL} {
+    test {Timed out scripts that modified data can't be killed by SCRIPT KILL} {
         set rd [valkey_deferring_client]
         r config set lua-time-limit 10
         run_script_on_connection $rd {redis.call('set',KEYS[1],'y'); while true do end} 1 x
@@ -1294,7 +1581,7 @@ start_server {tags {"scripting"}} {
 
     # Note: keep this test at the end of this server stanza because it
     # kills the server.
-    test {SHUTDOWN NOSAVE can kill a timedout script anyway} {
+    test {SHUTDOWN NOSAVE can kill a timed out script anyway} {
         # The server should be still unresponding to normal commands.
         catch {r ping} e
         assert_match {BUSY*} $e
@@ -1515,9 +1802,251 @@ start_server {tags {"scripting repl external:skip"}} {
 
 if {$is_eval eq 1 && $script_compatibility_api == "redis"} {
 start_server {tags {"scripting external:skip"}} {
-    r script debug sync
-    r eval {return 'hello'} 0
-    r eval {return 'hello'} 0
+    test {Test scripting debug smoke} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        r eval {return 'hello'} 0
+    }
+}
+
+start_server {tags {"scripting external:skip tls:skip"}} {
+    test {Forked scripting debug session does not suspend save points} {
+        set rd [valkey_deferring_client]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+        $rd eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$rd read]
+
+        set loglines [count_log_lines 0]
+        r config set save "1 1"
+        r set foo bar
+        # serverCron logs this line when the save point fires, before starting the
+        # save, so it does not depend on the save type (fork or forkless). Waiting for
+        # rdb_changes_since_last_save to reach 0 would also wait for the save to
+        # finish writing, which can be slow on a loaded runner.
+        wait_for_log_messages 0 {"*changes in * seconds. Saving*"} $loglines 50 100
+        $rd close
+        r config set save ""
+    }
+}
+
+start_server {tags {"scripting external:skip tls:skip"}} {
+    test {SCRIPT DEBUG on one client does not debug scripts of other clients} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal ok [r eval {local a = 'ok' return a} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
+    }
+
+    test {server.breakpoint() returns false in a script of a client that is not debugging} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        $rd script debug yes
+        assert_equal OK [$rd read]
+
+        assert_equal false [r eval {return tostring(server.breakpoint())} 0]
+
+        # The debugging client got no debugger output from that script.
+        $rd ping
+        assert_equal PONG [$rd read]
+    }
+
+    test {A debugging session talks to the client that runs the script} {
+        set rd1 [valkey_deferring_client]
+        # rd1 is closed in the body to end its session, so the deferred close
+        # only runs if the test fails before that.
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Read without blocking, so the test fails instead of hanging if the
+        # session talks to the other client.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The debugging session did not talk to the client that ran EVAL"
+        }
+        fconfigure $ch -blocking 1
+        $rd1 close
+
+        $rd2 ping
+        assert_equal PONG [$rd2 read]
+    }
+
+    test {A forked debugging session works after the client that enabled debugging disconnects} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list $rd1 close]
+        set rd2 [valkey_deferring_client]
+        test_defer [list catch [list $rd2 close]]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Close the enabling client before the session starts.
+        $rd2 close
+
+        $rd1 eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$rd1 read]
+        $rd1 write "*1\r\n\$8\r\ncontinue\r\n"
+        $rd1 flush
+        assert_equal {<endsession>} [$rd1 read]
+        assert_equal hello [$rd1 read]
+    }
+
+    test {A second debugging client gets a working session after the first session ends} {
+        set rd1 [valkey_deferring_client]
+        test_defer [list catch [list $rd1 close]]
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd1 script debug yes
+        assert_equal OK [$rd1 read]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # The first client runs a session and ends it.
+        $rd1 eval {return 'hello'} 0
+        set ch [$rd1 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The first client's session did not stop"
+        }
+        $rd1 close
+
+        # The second client's session must still stop and accept commands.
+        $rd2 eval {return 'hello2'} 0
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 continue
+        wait_for_condition 50 100 {
+            [string match {*<endsession>*} [append buf [read $ch]]]
+        } else {
+            fail "The second client's session did not finish: [string map {"\r\n" " "} $buf]"
+        }
+        fconfigure $ch -blocking 1
+        assert_no_match {*Unknown debugger command*} $buf
+    }
+
+    test {A debugging session starts at the default maxlen even after another client lowered it} {
+        set longval [string repeat x 120]
+
+        # Victim client: arm the debugger first, before the other client lowers
+        # maxlen, so it does not reset maxlen again at its own SCRIPT DEBUG.
+        set rd2 [valkey_deferring_client]
+        test_defer [list $rd2 close]
+        $rd2 script debug yes
+        assert_equal OK [$rd2 read]
+
+        # Another client runs a SYNC session, which shares the in-process
+        # debugger state, and lowers maxlen to 60.
+        set rd1 [valkey_client]
+        test_defer_fail [list catch [list $rd1 close]]
+        $rd1 script debug sync
+        assert_match {*Stopped at 1*} [$rd1 eval {return 1} 0]
+        assert_match {*truncated at 60*} [$rd1 maxlen 60]
+        $rd1 close
+
+        # The victim's session must start at the default maxlen, so its ARGV
+        # dump is printed in full rather than inheriting the maxlen of 60.
+        $rd2 eval {return 1} 1 k $longval
+        set ch [$rd2 channel]
+        fconfigure $ch -blocking 0
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match {*Stopped at*} [append buf [read $ch]]]
+        } else {
+            fail "the victim session did not stop: [string map {"\r\n" " "} $buf]"
+        }
+        $rd2 print ARGV
+        set buf ""
+        wait_for_condition 50 100 {
+            [string match "*$longval*" [append buf [read $ch]]]
+        } else {
+            fail "the victim's ARGV was trimmed; maxlen carried over from another client's session"
+        }
+        $rd2 continue
+        fconfigure $ch -blocking 1
+    }
+}
+
+start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {appendonly yes}} {
+    test {Stopping AOF during a rewrite does not reap a forked scripting debug session} {
+        r set foo bar
+        r config set rdb-key-save-delay 10000000
+        r config set lua-time-limit 10
+
+        set dbg [valkey_deferring_client]
+        $dbg script debug yes
+        assert_equal OK [$dbg read]
+        $dbg eval {return 'hello'} 0
+        assert_match {*Stopped at*} [$dbg read]
+        set dbg_pid [get_child_pid 0]
+
+        # serverCron doesn't reap children while a script is running. Send the
+        # commands in a single write, so the rewrite is started and killed right
+        # after the script, before serverCron runs.
+        set rd [valkey_deferring_client]
+        $rd write [format_command eval {while true do end} 0]
+        $rd write [format_command bgrewriteaof]
+        $rd write [format_command config set appendonly no]
+        $rd flush
+        wait_for_condition 50 100 {
+            [catch {r ping} e] == 1
+        } else {
+            fail "Can't wait for script to start running"
+        }
+
+        # End the debug session. Its child exits and waits to be reaped.
+        $dbg write [format_command c]
+        $dbg flush
+        assert_equal {<endsession>} [$dbg read]
+        wait_for_condition 50 100 {
+            ![process_is_alive $dbg_pid]
+        } else {
+            fail "Debug session child did not exit"
+        }
+
+        r script kill
+        assert_error {*killed*} {$rd read}
+        assert_match {*rewriting started*} [$rd read]
+        assert_equal OK [$rd read]
+
+        # serverCron reaps the debug session child and stops tracking it. If
+        # killing the rewrite child reaped it instead, the server keeps tracking
+        # it and kills its pid on shutdown.
+        wait_for_condition 50 100 {
+            [catch {exec ps -p $dbg_pid}]
+        } else {
+            fail "Debug session child was not reaped"
+        }
+        $dbg close
+        $rd close
+        restart_server 0 true false
+        assert_equal 0 [count_log_message 0 "Killing debugging session"]
+    }
 }
 
 start_server {tags {"scripting needs:debug external:skip"}} {
@@ -1525,13 +2054,13 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         r script debug sync
         r eval {return 'hello'} 0
         catch {r 'hello\0world'} e
-        assert_match {*Unknown Lua debugger command*} $e
+        assert_match {*Unknown debugger command*} $e
         catch {r 'hello\0'} e
-        assert_match {*Unknown Lua debugger command*} $e
+        assert_match {*Unknown debugger command*} $e
         catch {r '\0hello'} e
-        assert_match {*Unknown Lua debugger command*} $e
+        assert_match {*Unknown debugger command*} $e
         catch {r '\0hello\0'} e
-        assert_match {*Unknown Lua debugger command*} $e
+        assert_match {*Unknown debugger command*} $e
     }
 
     test {Test scripting debug lua stack overflow} {
@@ -1547,18 +2076,139 @@ start_server {tags {"scripting needs:debug external:skip"}} {
         reconnect
         assert_equal [r ping] {PONG}
     }
-    
+
     test {Test scripting debug lua server invocations} {
         r script debug sync
-        r eval {return 'hello'} 0 
+        r eval {return 'hello'} 0
         set cmd "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
         r write $cmd
         r flush
         set ret [r read]
-        puts $ret
         assert_match {*PONG*} $ret
-        reconnect 
+        reconnect
         assert_equal [r ping] {PONG}
+    }
+
+    test {Test scripting debug eval compile error does not leak Lua stack slots} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # lua_checkstack() refuses to reserve past 8000 slots, so leaking one per
+        # failed eval would make the server command below fail its stack check.
+        set cmd "*2\r\n\$4\r\neval\r\n\$3\r\n1 +\r\n"
+        for {set j 0} {$j < 8000} {incr j} {
+            r write $cmd
+            r flush
+            assert_match {*Error compiling code*} [r read]
+        }
+        r write "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug eval prints a table at the max nesting depth} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # At this depth the printer needs more stack than the line hook reserves.
+        set code "[string repeat \{ 10]1[string repeat \} 10]"
+        r write "*2\r\n\$4\r\neval\r\n\$[string length $code]\r\n$code\r\n"
+        r flush
+        set expected "<retval> [string repeat \{ 10]<max recursion level reached! Nested table?>[string repeat "; \}" 10]"
+        assert_equal $expected [lindex [r read] 0]
+        reconnect
+    }
+
+    test {Test scripting debug session survives SCRIPT FLUSH ASYNC that recreates the Lua state} {
+        # First debug session, Lua state is created.
+        r script debug sync
+        r eval {return 'hello'} 0
+        set cmd "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r write $cmd
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+
+        # Recreate the Lua engine.
+        r script flush async
+
+        # Second debug session must dispatch against the recreated Lua state.
+        r script debug sync
+        r eval {return 'hello'} 0
+        set cmd "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r write $cmd
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug print does not use-after-free the logged value} {
+        r script debug sync
+        r eval {return 'hello'} 1 somekey somearg
+        set cmd "*2\r\n\$5\r\nprint\r\n\$4\r\nARGV\r\n"
+        r write $cmd
+        r flush
+        assert_match {*<value>*somearg*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug command larger than one read} {
+        r script debug sync
+        r eval {return 'hello'} 0
+        # The debugger reads 1024 bytes at a time, so this command arrives in two reads.
+        set arg [string repeat x 1020]
+        r write "*2\r\n\$5\r\nprint\r\n\$1020\r\n$arg\r\n"
+        r flush
+        r read
+        reconnect
+        assert_equal [r ping] {PONG}
+    }
+
+    test {Test scripting debug input buffer is cleared after max client buffer error} {
+        r script debug sync
+        r eval {pcall(function()
+                    server.breakpoint()
+                    return 1
+                end)
+                server.breakpoint()
+                return 'done'} 0
+        r write "*1\r\n\$8\r\ncontinue\r\n"
+        r flush
+        r read
+        # pcall catches the buffer limit error, so the script stops at the second breakpoint.
+        r write "*[string repeat x [expr {1 << 20}]]"
+        r flush
+        assert_match {*Stopped at 6*} [r read]
+        r write "*2\r\n\$6\r\nserver\r\n\$4\r\nping\r\n"
+        r flush
+        assert_match {*PONG*} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug with an empty script} {
+        r script debug sync
+        assert_match {{* Stopped at 1, stop reason = step over} *} [r eval "\r\n" 0]
+        r write "*1\r\n\$4\r\nstep\r\n"
+        r flush
+        assert_equal {<endsession>} [r read]
+        assert_equal {} [r read]
+        reconnect
+    }
+
+    test {Test scripting debug deleting a breakpoint keeps the remaining ones} {
+        r script debug sync
+        r eval "local a = 1\nlocal b = 2\nlocal c = 3\nlocal d = 4\nlocal e = 5\nlocal f = 6\nreturn a" 0
+        r break 2
+        r break 4
+        r break 6
+        assert_equal {Breakpoint removed.} [lindex [r break -2] 0]
+        set bps [r break]
+        assert_equal {2 breakpoints set:} [lindex $bps 0]
+        assert_match {*#4 *} [lindex $bps 1]
+        assert_match {*#6 *} [lindex $bps 2]
+        assert_equal {Breakpoint removed.} [lindex [r break -6] 0]
+        assert_equal {Breakpoint removed.} [lindex [r break -4] 0]
+        assert_equal {No breakpoints set. Use 'b <line>' to add one.} [lindex [r break] 0]
+        reconnect
     }
 }
 
@@ -1619,7 +2269,7 @@ start_server {tags {"scripting external:skip"}} {
         # "return 1" is ok since it was moved to tail.
         assert_equal 1 [r evalsha e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0]
         # "return 2" is ok since it was moved to tail.
-        assert_equal 1 [r evalsha e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0]
+        assert_equal 2 [r evalsha 7f923f79fe76194c868d7e1d0820de36700eb649 0]
         # "return 3" was evicted.
         assert_error {NOSCRIPT*} {r evalsha 09d3822de862f46d784e6a36848b4f0736dda47a 0}
         # Others are ok.
@@ -1645,6 +2295,180 @@ start_server {tags {"scripting external:skip"}} {
         assert_equal $evicted [expr $num-500]
         # cached = num load scripts + 500 eval scripts
         assert_equal $cached [expr $num+500]
+    }
+
+    test {Lua scripts promoted from eval to script load} {
+        r script flush
+
+        r eval "return 'hello world'" 0
+        set sha [r script load "return 'hello world'"]
+        for {set j 1} {$j <= 500} {incr j} {
+            r script load "return $j"
+            r eval "return 'str_$j'" 0
+        }
+        assert_equal {hello world} [r evalsha $sha 0]
+    }
+
+    test {Lua scripts memory for LRU script SHA copies} {
+        r script flush
+
+        # Perform 500 EVAL cycles, then use script to load the same data to
+        # discard all LRU list nodes.
+        for {set j 1} {$j <= 500} {incr j} {
+            r eval "return $j" 0
+        }
+        set mem_before [s used_memory_scripts_eval]
+        for {set j 1} {$j <= 500} {incr j} {
+            r script load "return $j"
+        }
+        set mem_after [s used_memory_scripts_eval]
+
+        # Each script differs by at least 40 bytes SHA + 24 (or 12) bytes listNode.
+        set arch_bits [s arch_bits]
+        set diff [expr $mem_before - $mem_after]
+        if {$arch_bits == 64} {
+            assert_morethan $diff [expr 64 * 500]
+        } elseif {$arch_bits == 32} {
+            assert_morethan $diff [expr 52 * 500]
+        }
+    }
+
+    test {maxmemory-scripts does not change the EVAL script count limit} {
+        r script flush sync
+        r config resetstat
+        r config set maxmemory-scripts 100MB
+
+        for {set j 1} {$j <= 501} {incr j} {
+            assert_equal $j [r eval "return $j" 0]
+        }
+        assert_equal 500 [s number_of_cached_scripts]
+        assert_equal 1 [s evicted_scripts]
+
+        r config set maxmemory-scripts 0
+    }
+
+    test {maxmemory-scripts will trigger eviction during large EVAL scripts} {
+        r script flush sync
+        r config resetstat
+        r config set maxmemory-scripts 1MB
+
+        set padding [string repeat x 100000]
+        for {set j 1} {$j <= 500} {incr j} {
+            assert_equal $j [r eval "--$padding\nreturn $j" 0]
+        }
+        assert_morethan [s evicted_scripts] 0
+        assert_lessthan [s number_of_cached_scripts] 500
+
+        r config set maxmemory-scripts 0
+    }
+
+    test {maxmemory-scripts set in runtime will trigger eviction} {
+        r script flush sync
+        r config resetstat
+
+        set padding [string repeat x 100000]
+        for {set j 1} {$j <= 500} {incr j} {
+            assert_equal $j [r eval "--$padding\nreturn $j" 0]
+        }
+        assert_equal 500 [s number_of_cached_scripts]
+
+        r config set maxmemory-scripts 1MB
+        wait_for_condition 1000 10 {
+            [s evicted_scripts] > 0 &&
+            [s number_of_cached_scripts] < 500
+        } else {
+            fail "scripts eviction did not start in time"
+        }
+
+        r config set maxmemory-scripts 0
+    }
+
+    test {maxmemory-scripts only evicts EVAL scripts} {
+        r script flush sync
+        r config resetstat
+        r config set maxmemory-scripts 1MB
+
+        set padding [string repeat x 100000]
+        set shas {}
+        for {set j 1} {$j <= 500} {incr j} {
+            set sha [r script load "--$padding\nreturn $j"]
+            lappend shas $sha
+            assert_equal $j [r evalsha $sha 0]
+        }
+        assert_equal 500 [s number_of_cached_scripts]
+        assert_equal 0 [s evicted_scripts]
+
+        for {set j 1001} {$j <= 1500} {incr j} {
+            assert_equal $j [r eval "--$padding\nreturn $j" 0]
+        }
+        assert_morethan [s evicted_scripts] 0
+
+        for {set j 1} {$j <= 500} {incr j} {
+            set sha [lindex $shas [expr {$j - 1}]]
+            assert_equal $j [r evalsha $sha 0]
+        }
+
+        r config set maxmemory-scripts 0
+    }
+
+    test {The combination of maxmemory-scripts and maxmemory} {
+        r script flush sync
+        r config resetstat
+
+        # maxmemory-scripts percentage value is not working if maxmemory is 0
+        r config set maxmemory 0
+        r config set maxmemory-scripts 1%
+        set padding [string repeat x 100000]
+        for {set j 1} {$j <= 500} {incr j} {
+            assert_equal $j [r eval "--$padding\nreturn $j" 0]
+        }
+        assert_equal 500 [s number_of_cached_scripts]
+        assert_equal 0 [s evicted_scripts]
+
+        r config set maxmemory 100MB
+        wait_for_condition 1000 10 {
+            [s evicted_scripts] > 0 &&
+            [s number_of_cached_scripts] < 500
+        } else {
+            fail "scripts eviction did not start in time"
+        }
+
+        r config set maxmemory 0
+        r config set maxmemory-scripts 0
+    }
+
+    test {SCRIPT LOAD returns OOM after evicting keys} {
+        r flushall sync
+        r script flush sync
+        r config resetstat
+        r config set maxmemory 0
+        r config set maxmemory-policy allkeys-random
+
+        set value [string repeat x [expr 1024 * 1024]]
+        for {set j 0} {$j < 50} {incr j} {
+            r set "script-load-key:$j" $value
+        }
+
+        set used [expr {[s used_memory] - [s mem_not_counted_for_evict]}]
+        set limit [expr {$used + 10*1024}]
+        r config set maxmemory $limit
+
+        set padding [string repeat x 100000]
+        for {set j 1} {$j <= 5000} {incr j} {
+            catch {r script load "--$padding\nreturn $j"} e
+            if {[string match "OOM *" $e]} {
+                break
+            }
+        }
+        r config set maxmemory 1
+        assert_error {OOM command not allowed*} {r script load "--$padding\nreturn 0"}
+        assert_morethan [s evicted_keys] 0
+        assert_equal 0 [s evicted_scripts]
+        assert_morethan [s number_of_cached_scripts] 0
+        assert_lessthan [s number_of_cached_scripts] 5000
+
+        r config set maxmemory 0
+        r config set maxmemory-policy noeviction
     }
 }
 
@@ -1928,7 +2752,7 @@ start_server {tags {"scripting"}} {
                 return 1
             } 0
         } e
-        assert_match {*Unexpected engine in script shebang*} $e
+        assert_match {*Could not find scripting engine*} $e
 
         assert_equal [r eval {#!lua
             return 1
@@ -1955,7 +2779,7 @@ start_server {tags {"scripting"}} {
 
     test "allow-oom shebang flag" {
         r set x 123
-    
+
         r config set maxmemory 1
 
         # Fail to execute deny-oom command in OOM condition (backwards compatibility mode without flags)
@@ -2028,7 +2852,7 @@ start_server {tags {"scripting"}} {
             } 1 x
         }
     }
-    
+
     start_server {tags {"external:skip"}} {
         r -1 set x "some value"
         test "no-writes shebang flag on replica" {
@@ -2201,13 +3025,13 @@ start_server {tags {"scripting"}} {
                 return redis.call('get','x')
             } 1 x
         }
-        
+
         assert_match {foobar} [
             r eval {#!lua flags=allow-stale,no-writes
                 return redis.call('echo','foobar')
             } 0
         ]
-        
+
         # Test again with EVALSHA
         set sha [
             r script load {#!lua flags=allow-stale,no-writes
@@ -2215,7 +3039,7 @@ start_server {tags {"scripting"}} {
             }
         ]
         assert_match {foobar} [r evalsha $sha 0]
-        
+
         r replicaof no one
         r config set replica-serve-stale-data yes
         set _ {}
@@ -2267,7 +3091,7 @@ start_server {tags {"scripting"}} {
         assert_equal [s total_error_replies] {1}
         assert_match {calls=0*rejected_calls=1,failed_calls=0*} [cmdrstat set r]
         assert_match {calls=1*rejected_calls=0,failed_calls=0*} [cmdrstat eval r]
-        
+
         # Returning an error object from lua is handled as a valid RESP error result.
         r config resetstat
         assert_error {OOM command not allowed when used memory > 'maxmemory'.} {
@@ -2289,7 +3113,7 @@ start_server {tags {"scripting"}} {
         assert_equal [s total_error_replies] {1}
         assert_match {calls=1*rejected_calls=0,failed_calls=1*} [cmdrstat select r]
         assert_match {calls=1*rejected_calls=0,failed_calls=1*} [cmdrstat eval r]
-        
+
         # redis.pcall() failure due to error in server command returns lua error table with server error message without '-' prefix
         r config resetstat
         assert_equal [
@@ -2345,7 +3169,7 @@ start_server {tags {"scripting"}} {
         assert_match {calls=1*rejected_calls=0,failed_calls=1*} [cmdrstat geoadd r]
         assert_match {calls=1*rejected_calls=0,failed_calls=1*} [cmdrstat eval r]
     } {} {cluster:skip}
-    
+
     test "LUA redis.error_reply API" {
         r config resetstat
         assert_error {MY_ERR_CODE custom msg} {
@@ -2370,6 +3194,24 @@ start_server {tags {"scripting"}} {
         ] {+MY_OK_CODE custom msg}
         r readraw 0
         assert_equal [errorrstat MY_ERR_CODE r] {} ;# error stats were not incremented
+    }
+
+    test "LUA redis.error_reply API sanitation" {
+        r config resetstat
+        assert_error {ERR*} {
+            r eval {error(redis.error_reply("-ERR\r\n-ERR FAKE"))} 0
+        }
+        assert_equal PONG [r ping]
+        assert_equal [errorrstat ERR r] {count=1}
+    }
+
+    test "LUA error function API sanitation" {
+        r config resetstat
+        assert_error {ERR*} {
+            r eval {error("-ERR\r\n-ERR FAKE")} 0
+        }
+        assert_equal PONG [r ping]
+        assert_equal [errorrstat ERR r] {count=1}
     }
 
     test "LUA test pcall" {
@@ -2423,5 +3265,87 @@ start_server {tags {"scripting"}} {
             # Assert the string has been trimmed and the 80 bytes from the previous alloc were not kept.
             assert { [r memory usage foo] <= $expected_memory};
         }
+    }
+
+    test {EVAL - Scripts support NULL byte} {
+        assert_equal [r eval "return \"\x00\";" 0] "\x00"
+        # Using a null byte never seemed to work with functions, so
+        # we don't have a test for that case.
+    }
+
+    test {EVAL - explicit error() call handling} {
+        # error("simple string error")
+        assert_error {ERR user_script:1: simple string error script: *} {
+            r eval "error('simple string error')" 0
+        }
+
+        # error({"err": "ERR table error"})
+        assert_error {ERR table error script: *} {
+            r eval "error({err='ERR table error'})" 0
+        }
+
+        # error({})
+        assert_error {ERR unknown error script: *} {
+            r eval "error({})" 0
+        }
+    }
+
+    test {EVAL - SELECT inside script affects subsequent commands in same script} {
+        r select 0
+        r del testkey
+        r set testkey "db0_value"
+        
+        # Run script that:
+        # 1. Reads from DB 0
+        # 2. Switches to DB 1
+        # 3. Sets a key in DB 1
+        # 4. Returns the value from DB 1
+        set result [run_script {
+            local db0_val = server.call('get', 'testkey')
+            server.call('select', '1')
+            server.call('set', 'testkey', 'db1_value')
+            return server.call('get', 'testkey')
+        } 1 testkey]
+        
+        # Script returned the DB 1 value
+        assert_equal "db1_value" $result
+        
+        # Verify we're back in DB 0 after script
+        assert_equal "db0_value" [r get testkey]
+        
+        # Verify DB 1 has the new value that was set by the script
+        r select 1
+        assert_equal "db1_value" [r get testkey]
+        
+        # Cleanup
+        r del testkey
+        r select 0
+        r del testkey
+        set _ {}
+    } {} {singledb:skip}
+
+    test "Don't stop the dirty scripts when an OOM occurs midway through execution" {
+        r flushall
+        r config set maxmemory 1
+        r eval {
+            server.call('get', KEYS[1])
+            server.call('del', KEYS[1])
+            server.call('set', KEYS[1], ARGV[1])
+        } 1 foo bar
+       assert_equal bar [r get foo]
+       r config set maxmemory 0
+    }
+
+    test "Stop the non-dirty scripts when an OOM occurs midway through execution" {
+        r flushall
+        r config set maxmemory 1
+        assert_error {OOM *} {
+            r eval {
+                server.call('get', KEYS[1])
+                server.call('set', KEYS[1], ARGV[1])
+            } 1 foo bar
+        }
+       assert_equal {} [r get foo]
+       r config set maxmemory 0
     }
 }

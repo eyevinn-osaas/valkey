@@ -112,19 +112,19 @@ tags "modules" {
                         {incr notifications}
                         {incr notifications}
                         {incr testkeyspace:expired}
-                        {del asdf*}
+                        {unlink asdf*}
                         {exec}
                         {multi}
                         {incr notifications}
                         {incr notifications}
                         {incr testkeyspace:expired}
-                        {del asdf*}
+                        {unlink asdf*}
                         {exec}
                         {multi}
                         {incr notifications}
                         {incr notifications}
                         {incr testkeyspace:expired}
-                        {del asdf*}
+                        {unlink asdf*}
                         {exec}
                     }
                     close_replication_stream $repl
@@ -137,7 +137,7 @@ tags "modules" {
                     $master set asdf1 1
                     $master set asdf2 2
                     $master set asdf3 3
-          
+
                     $master config set maxmemory-policy allkeys-random
                     $master config set maxmemory 1
 
@@ -154,7 +154,7 @@ tags "modules" {
                     # that performs `RedisModule_Call(ctx, "INCR", "c", "multi");` if the notification is inside multi exec.
                     # so we will have 2 keys, "notifications" and "multi".
                     wait_for_condition 500 10 {
-                        [$replica dbsize] eq 2 
+                        [$replica dbsize] eq 2
                     } else {
                         fail "Not all keys have been evicted"
                     }
@@ -211,15 +211,15 @@ tags "modules" {
                         {exec}
                         {multi}
                         {incr notifications}
-                        {del asdf*}
+                        {unlink asdf*}
                         {exec}
                         {multi}
                         {incr notifications}
-                        {del asdf*}
+                        {unlink asdf*}
                         {exec}
                         {multi}
                         {incr notifications}
-                        {del asdf*}
+                        {unlink asdf*}
                         {exec}
                         {multi}
                         {incr notifications}
@@ -257,11 +257,11 @@ tags "modules" {
                         {exec}
                         {multi}
                         {incr notifications}
-                        {del timer-maxmemory-volatile-*}
+                        {unlink timer-maxmemory-volatile-*}
                         {exec}
                         {multi}
                         {incr notifications}
-                        {del timer-maxmemory-volatile-*}
+                        {unlink timer-maxmemory-volatile-*}
                         {exec}
                     }
                     close_replication_stream $repl
@@ -583,12 +583,13 @@ tags "modules" {
                     after 110
 
                     set repl [attach_to_replication_stream]
+                    assert_equal [$replica propagate-test.obeyed] 0
                     $master propagate-test.incr k1
 
                     assert_replication_stream $repl {
                         {multi}
                         {select *}
-                        {del k1}
+                        {unlink k1}
                         {propagate-test.incr k1}
                         {exec}
                     }
@@ -596,8 +597,14 @@ tags "modules" {
 
                     assert_equal [$master get k1] 1
                     assert_equal [$master ttl k1] -1
+                    wait_for_ofs_sync $master $replica
                     assert_equal [$replica get k1] 1
                     assert_equal [$replica ttl k1] -1
+                    # Validate that replicated commands were "obeyed" from primary.
+                    assert_equal [$replica propagate-test.obeyed] 1
+                    $master propagate-test.incr k1
+                    wait_for_ofs_sync $master $replica
+                    assert_equal [$replica propagate-test.obeyed] 2
                 }
 
                 test {module notification on set} {
@@ -619,9 +626,9 @@ tags "modules" {
                         fail "Failed to wait for set to be replicated"
                     }
 
-                    # Currently the `del` command comes after the notification.
+                    # Currently the `unlink` command comes after the notification.
                     # When we fix spop to fire notification at the end (like all other commands),
-                    # the `del` will come first.
+                    # the `unlink` will come first.
                     assert_replication_stream $repl {
                         {multi}
                         {select *}
@@ -631,7 +638,7 @@ tags "modules" {
                         {multi}
                         {incr notifications}
                         {incr notifications}
-                        {del s}
+                        {unlink s}
                         {exec}
                     }
                     close_replication_stream $repl
@@ -641,7 +648,7 @@ tags "modules" {
                     set repl [attach_to_replication_stream]
 
                     $master flushall
-                    
+
                     $master get unexisting_key
 
                     wait_for_condition 500 10 {
@@ -661,7 +668,7 @@ tags "modules" {
                         {get unexisting_key}
                         {exec}
                     }
-                    
+
                     close_replication_stream $repl
                 }
 
@@ -722,29 +729,30 @@ tags "modules aof" {
             assert_equal [s 0 unexpected_error_replies] 0
         }
     }
-    test "Modules RM_Call does not update stats during aof load: AOF-load type $aofload_type" {
+    foreach cmd {rm_call_replicate vm_call_argv_replicate} {
+    test "Modules RM_Call does not update stats during aof load: AOF-load type $aofload_type cmd $cmd" {
         start_server [list overrides [list loadmodule "$miscmodule"]] {
             # Enable the AOF
             r config set appendonly yes
             r config set auto-aof-rewrite-percentage 0 ; # Disable auto-rewrite.
             waitForBgrewriteaof r
-            
+
             r config resetstat
             r set foo bar
             r EVAL {return redis.call('SET', KEYS[1], ARGV[1])} 1 foo bar2
-            r test.rm_call_replicate set foo bar3
-            r EVAL {return redis.call('test.rm_call_replicate',ARGV[1],KEYS[1],ARGV[2])} 1 foo set bar4
-            
+            r test.$cmd set foo bar3
+            r EVAL "return redis.call('test.$cmd',ARGV\[1\],KEYS\[1\],ARGV\[2\])" 1 foo set bar4
+
             r multi
             r set foo bar5
             r EVAL {return redis.call('SET', KEYS[1], ARGV[1])} 1 foo bar6
-            r test.rm_call_replicate set foo bar7
-            r EVAL {return redis.call('test.rm_call_replicate',ARGV[1],KEYS[1],ARGV[2])} 1 foo set bar8
+            r test.$cmd set foo bar7
+            r EVAL "return redis.call('test.$cmd',ARGV\[1\],KEYS\[1\],ARGV\[2\])" 1 foo set bar8
             r exec
 
             assert_match {*calls=8,*,rejected_calls=0,failed_calls=0} [cmdrstat set r]
-            
-            
+
+
             # Load the AOF
             if {$aofload_type == "debug_cmd"} {
                 r config resetstat
@@ -754,10 +762,11 @@ tags "modules aof" {
                 restart_server 0 true false
                 wait_done_loading r
             }
-            
+
             assert_no_match {*calls=*} [cmdrstat set r]
-            
+
         }
+    }
     }
     }
 }

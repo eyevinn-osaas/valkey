@@ -16,7 +16,7 @@
  * ----------------------------------------------------------------------------
  *
  * Copyright (c) 2009-2012, Pieter Noordhuis <pcnoordhuis at gmail dot com>
- * Copyright (c) 2009-2012, Salvatore Sanfilippo <antirez at gmail dot com>
+ * Copyright (c) 2009-2012, Redis Ltd.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -55,6 +55,8 @@
 #include "crc64.h"
 #include "config.h"
 #include "server.h"
+#include "connhelpers.h"
+#include "compression_stream.h"
 
 /* ------------------------- Buffer I/O implementation ----------------------- */
 
@@ -86,16 +88,17 @@ static int rioBufferFlush(rio *r) {
 }
 
 static const rio rioBufferIO = {
-    rioBufferRead,
-    rioBufferWrite,
-    rioBufferTell,
-    rioBufferFlush,
-    NULL,       /* update_checksum */
-    0,          /* current checksum */
-    0,          /* flags */
-    0,          /* bytes read or written */
-    0,          /* read/write chunk size */
-    {{NULL, 0}} /* union for io-specific vars */
+    .read = rioBufferRead,
+    .write = rioBufferWrite,
+    .tell = rioBufferTell,
+    .flush = rioBufferFlush,
+    .read_some = NULL,
+    .update_cksum = NULL,
+    .cksum = 0,
+    .flags = 0,
+    .processed_bytes = 0,
+    .max_processing_chunk = 0,
+    .io = {{NULL, 0}},
 };
 
 void rioInitWithBuffer(rio *r, sds s) {
@@ -126,11 +129,11 @@ static size_t rioFileWrite(rio *r, const void *buf, size_t len) {
         if (r->io.file.buffered >= r->io.file.autosync) {
             fflush(r->io.file.fp);
 
-            size_t processed = r->processed_bytes + nwritten;
+            size_t processed = r->stream_processed_bytes + nwritten;
             serverAssert(processed % r->io.file.autosync == 0);
             serverAssert(r->io.file.buffered == r->io.file.autosync);
 
-#if HAVE_SYNC_FILE_RANGE
+#if defined(HAVE_SYNC_FILE_RANGE) && HAVE_SYNC_FILE_RANGE
             /* Start writeout asynchronously. */
             if (sync_file_range(fileno(r->io.file.fp), processed - r->io.file.autosync, r->io.file.autosync,
                                 SYNC_FILE_RANGE_WRITE) == -1)
@@ -166,7 +169,14 @@ static size_t rioFileWrite(rio *r, const void *buf, size_t len) {
 
 /* Returns 1 or 0 for success/failure. */
 static size_t rioFileRead(rio *r, void *buf, size_t len) {
-    return fread(buf, len, 1, r->io.file.fp);
+    return fread(buf, 1, len, r->io.file.fp) == len;
+}
+
+/* Partial-read variant: returns bytes read (may be less than len), 0 on EOF, -1 on error. */
+static ssize_t rioFileReadSome(rio *r, void *buf, size_t len) {
+    size_t got = fread(buf, 1, len, r->io.file.fp);
+    if (got == 0 && ferror(r->io.file.fp)) return -1;
+    return (ssize_t)got;
 }
 
 /* Returns read/write position in file. */
@@ -181,12 +191,17 @@ static int rioFileFlush(rio *r) {
 }
 
 static const rio rioFileIO = {
-    rioFileRead, rioFileWrite, rioFileTell, rioFileFlush, NULL, /* update_checksum */
-    0,                                                          /* current checksum */
-    0,                                                          /* flags */
-    0,                                                          /* bytes read or written */
-    0,                                                          /* read/write chunk size */
-    {{NULL, 0}}                                                 /* union for io-specific vars */
+    .read = rioFileRead,
+    .write = rioFileWrite,
+    .tell = rioFileTell,
+    .flush = rioFileFlush,
+    .read_some = rioFileReadSome,
+    .update_cksum = NULL,
+    .cksum = 0,
+    .flags = 0,
+    .processed_bytes = 0,
+    .max_processing_chunk = 0,
+    .io = {{NULL, 0}},
 };
 
 void rioInitWithFile(rio *r, FILE *fp) {
@@ -210,50 +225,87 @@ static size_t rioConnWrite(rio *r, const void *buf, size_t len) {
     return 0; /* Error, this target does not yet support writing. */
 }
 
-/* Returns 1 or 0 for success/failure. */
-static size_t rioConnRead(rio *r, void *buf, size_t len) {
+/* Fill the connection read buffer until at least min_available bytes are available.
+ * Returns 1 on success, 0 on EOF, -1 on error. */
+static int rioConnEnsureBuffered(rio *r, size_t min_available) {
     size_t avail = sdslen(r->io.conn.buf) - r->io.conn.pos;
 
     /* If the buffer is too small for the entire request: realloc. */
-    if (sdslen(r->io.conn.buf) + sdsavail(r->io.conn.buf) < len)
-        r->io.conn.buf = sdsMakeRoomFor(r->io.conn.buf, len - sdslen(r->io.conn.buf));
+    if (sdslen(r->io.conn.buf) + sdsavail(r->io.conn.buf) < min_available)
+        r->io.conn.buf = sdsMakeRoomFor(r->io.conn.buf, min_available - sdslen(r->io.conn.buf));
 
     /* If the remaining unused buffer is not large enough: memmove so that we
      * can read the rest. */
-    if (len > avail && sdsavail(r->io.conn.buf) < len - avail) {
+    if (min_available > avail && sdsavail(r->io.conn.buf) < min_available - avail) {
         sdsrange(r->io.conn.buf, r->io.conn.pos, -1);
         r->io.conn.pos = 0;
     }
 
-    /* Make sure the caller didn't request to read past the limit.
-     * If they didn't we'll buffer till the limit, if they did, we'll
-     * return an error. */
-    if (r->io.conn.read_limit != 0 && r->io.conn.read_limit < r->io.conn.read_so_far + len) {
-        errno = EOVERFLOW;
-        return 0;
-    }
-
-    /* If we don't already have all the data in the sds, read more */
-    while (len > sdslen(r->io.conn.buf) - r->io.conn.pos) {
-        size_t buffered = sdslen(r->io.conn.buf) - r->io.conn.pos;
-        size_t needs = len - buffered;
+    while (avail < min_available) {
+        size_t needs = min_available - avail;
         /* Read either what's missing, or PROTO_IOBUF_LEN, the bigger of
          * the two. */
         size_t toread = needs < PROTO_IOBUF_LEN ? PROTO_IOBUF_LEN : needs;
         if (toread > sdsavail(r->io.conn.buf)) toread = sdsavail(r->io.conn.buf);
-        if (r->io.conn.read_limit != 0 && r->io.conn.read_so_far + buffered + toread > r->io.conn.read_limit) {
-            toread = r->io.conn.read_limit - r->io.conn.read_so_far - buffered;
+        if (r->io.conn.read_limit != 0) {
+            size_t remaining =
+                r->io.conn.read_so_far >= r->io.conn.read_limit ? 0 : r->io.conn.read_limit - r->io.conn.read_so_far;
+            if (avail >= remaining) {
+                toread = 0;
+            } else if (toread > remaining - avail) {
+                toread = remaining - avail;
+            }
         }
+        if (toread == 0) return 0;
+
         int retval = connRead(r->io.conn.conn, (char *)r->io.conn.buf + sdslen(r->io.conn.buf), toread);
         if (retval == 0) {
             return 0;
         } else if (retval < 0) {
             if (connLastErrorRetryable(r->io.conn.conn)) continue;
             if (errno == EWOULDBLOCK) errno = ETIMEDOUT;
-            return 0;
+            return -1;
         }
         sdsIncrLen(r->io.conn.buf, retval);
+        avail = sdslen(r->io.conn.buf) - r->io.conn.pos;
     }
+
+    return 1;
+}
+
+/* Partial-read variant: returns bytes read, 0 on EOF, -1 on error. */
+static ssize_t rioConnReadSome(rio *r, void *buf, size_t len) {
+    size_t avail = sdslen(r->io.conn.buf) - r->io.conn.pos;
+
+    if (r->io.conn.read_limit != 0 && r->io.conn.read_so_far >= r->io.conn.read_limit) {
+        return 0;
+    }
+    if (avail == 0) {
+        int fill_rc = rioConnEnsureBuffered(r, 1);
+        if (fill_rc <= 0) return fill_rc;
+        avail = sdslen(r->io.conn.buf) - r->io.conn.pos;
+    }
+    if (r->io.conn.read_limit != 0) {
+        size_t remaining = r->io.conn.read_limit - r->io.conn.read_so_far;
+        if (len > remaining) len = remaining;
+    }
+
+    size_t got = avail < len ? avail : len;
+    memcpy(buf, (char *)r->io.conn.buf + r->io.conn.pos, got);
+    r->io.conn.read_so_far += got;
+    r->io.conn.pos += got;
+    return (ssize_t)got;
+}
+
+/* Returns 1 or 0 for success/failure. */
+static size_t rioConnRead(rio *r, void *buf, size_t len) {
+    if (r->io.conn.read_limit != 0 &&
+        (r->io.conn.read_so_far > r->io.conn.read_limit ||
+         len > r->io.conn.read_limit - r->io.conn.read_so_far)) {
+        errno = EOVERFLOW;
+        return 0;
+    }
+    if (rioConnEnsureBuffered(r, len) != 1) return 0;
 
     memcpy(buf, (char *)r->io.conn.buf + r->io.conn.pos, len);
     r->io.conn.read_so_far += len;
@@ -275,12 +327,17 @@ static int rioConnFlush(rio *r) {
 }
 
 static const rio rioConnIO = {
-    rioConnRead, rioConnWrite, rioConnTell, rioConnFlush, NULL, /* update_checksum */
-    0,                                                          /* current checksum */
-    0,                                                          /* flags */
-    0,                                                          /* bytes read or written */
-    0,                                                          /* read/write chunk size */
-    {{NULL, 0}}                                                 /* union for io-specific vars */
+    .read = rioConnRead,
+    .write = rioConnWrite,
+    .tell = rioConnTell,
+    .flush = rioConnFlush,
+    .read_some = rioConnReadSome,
+    .update_cksum = NULL,
+    .cksum = 0,
+    .flags = 0,
+    .processed_bytes = 0,
+    .max_processing_chunk = 0,
+    .io = {{NULL, 0}},
 };
 
 /* Create an RIO that implements a buffered read from an fd
@@ -309,7 +366,7 @@ void rioFreeConn(rio *r, sds *remaining) {
 }
 
 /* ------------------- File descriptor implementation ------------------
- * This target is used to write the RDB file to pipe, when the master just
+ * This target is used to write the RDB file to pipe, when the primary just
  * streams the data to the replicas without creating an RDB on-disk image
  * (diskless replication option).
  * It only implements writes. */
@@ -326,10 +383,10 @@ static size_t rioFdWrite(rio *r, const void *buf, size_t len) {
 
     /* For small writes, we rather keep the data in user-space buffer, and flush
      * it only when it grows. however for larger writes, we prefer to flush
-     * any pre-existing buffer, and write the new one directly without reallocs
+     * any preexisting buffer, and write the new one directly without reallocs
      * and memory copying. */
     if (len > PROTO_IOBUF_LEN) {
-        /* First, flush any pre-existing buffered data. */
+        /* First, flush any preexisting buffered data. */
         if (sdslen(r->io.fd.buf)) {
             if (rioFdWrite(r, NULL, 0) == 0) return 0;
         }
@@ -387,12 +444,17 @@ static int rioFdFlush(rio *r) {
 }
 
 static const rio rioFdIO = {
-    rioFdRead,  rioFdWrite, rioFdTell, rioFdFlush, NULL, /* update_checksum */
-    0,                                                   /* current checksum */
-    0,                                                   /* flags */
-    0,                                                   /* bytes read or written */
-    0,                                                   /* read/write chunk size */
-    {{NULL, 0}}                                          /* union for io-specific vars */
+    .read = rioFdRead,
+    .write = rioFdWrite,
+    .tell = rioFdTell,
+    .flush = rioFdFlush,
+    .read_some = NULL,
+    .update_cksum = NULL,
+    .cksum = 0,
+    .flags = 0,
+    .processed_bytes = 0,
+    .max_processing_chunk = 0,
+    .io = {{NULL, 0}},
 };
 
 void rioInitWithFd(rio *r, int fd) {
@@ -412,7 +474,83 @@ void rioFreeFd(rio *r) {
 /* This function can be installed both in memory and file streams when checksum
  * computation is needed. */
 void rioGenericUpdateChecksum(rio *r, const void *buf, size_t len) {
+    if ((r->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) != 0) return; // skip RDB checksum
     r->cksum = crc64(r->cksum, buf, len);
+}
+
+void rioAttachStreamWriter(rio *r, streamWriter *writer) {
+    serverAssert(writer != NULL);
+    serverAssert(r->stream_writer == NULL);
+    serverAssert(r->stream_reader == NULL);
+    r->stream_writer = writer;
+}
+
+void rioDetachStreamWriter(rio *r) {
+    r->stream_writer = NULL;
+}
+
+void rioAttachStreamReader(rio *r, streamReader *reader) {
+    serverAssert(reader != NULL);
+    serverAssert(r->stream_reader == NULL);
+    serverAssert(r->stream_writer == NULL);
+    r->stream_reader = reader;
+}
+
+void rioDetachStreamReader(rio *r) {
+    r->stream_reader = NULL;
+}
+
+size_t rioWriteStream(rio *r, const void *buf, size_t len) {
+    serverAssert(r->stream_writer != NULL);
+    if (streamWriterWrite(r->stream_writer, buf, len) == C_OK) return 1;
+    r->flags |= RIO_FLAG_WRITE_ERROR;
+    return 0;
+}
+
+size_t rioReadStream(rio *r, void *buf, size_t len) {
+    serverAssert(r->stream_reader != NULL);
+
+    uint8_t *dst = (uint8_t *)buf;
+    size_t remaining = len;
+    while (remaining > 0) {
+        ssize_t nread = streamReaderRead(r->stream_reader, dst, remaining);
+        if (nread <= 0) {
+            r->flags |= RIO_FLAG_READ_ERROR;
+            return 0;
+        }
+        remaining -= (size_t)nread;
+        dst += nread;
+    }
+    return 1;
+}
+
+/* rioRead() is for callers that know an exact logical field size. A stream
+ * reader instead treats its input buffer size as a capacity, so its callback
+ * uses this upper-bound raw read. Read up to `len` bytes from the concrete
+ * backend without stream dispatch or logical checksum/accounting. Returns:
+ * - >0 bytes read
+ * -  0 on EOF
+ * - -1 on error (sticky read error is latched on the rio) */
+ssize_t rioReadRawPartial(rio *r, void *buf, size_t len) {
+    if (r->flags & (RIO_FLAG_READ_ERROR | RIO_FLAG_CLOSE_ASAP)) return -1;
+    if (len == 0) return 0;
+    if (!r->read_some) {
+        r->flags |= RIO_FLAG_READ_ERROR;
+        return -1;
+    }
+
+    size_t bytes_to_read =
+        (r->max_processing_chunk && r->max_processing_chunk < len) ? r->max_processing_chunk : len;
+    ssize_t got = r->read_some(r, buf, bytes_to_read);
+
+    if (got < 0) {
+        r->flags |= RIO_FLAG_READ_ERROR;
+        return -1;
+    }
+    if (got > 0) {
+        r->stream_processed_bytes += (size_t)got;
+    }
+    return got;
 }
 
 /* Set the file-based rio object to auto-fsync every 'bytes' file written.
@@ -435,20 +573,6 @@ void rioSetAutoSync(rio *r, off_t bytes) {
  * This feature can reduce the cache footprint backed by the file. */
 void rioSetReclaimCache(rio *r, int enabled) {
     r->io.file.reclaim_cache = enabled;
-}
-
-/* Check the type of rio. */
-uint8_t rioCheckType(rio *r) {
-    if (r->read == rioFileRead) {
-        return RIO_TYPE_FILE;
-    } else if (r->read == rioBufferRead) {
-        return RIO_TYPE_BUFFER;
-    } else if (r->read == rioConnRead) {
-        return RIO_TYPE_CONN;
-    } else {
-        /* r->read == rioFdRead */
-        return RIO_TYPE_FD;
-    }
 }
 
 /* --------------------------- Higher level interface --------------------------
@@ -495,4 +619,171 @@ size_t rioWriteBulkDouble(rio *r, double d) {
     dlen = fpconv_dtoa(d, dbuf);
     dbuf[dlen] = '\0';
     return rioWriteBulkString(r, dbuf, dlen);
+}
+
+/* Returns 1 or 0 for success/failure.
+ * The function returns success as long as we are able to correctly write
+ * to at least one file descriptor.
+ *
+ * When buf is NULL and len is 0, the function performs a flush operation
+ * if there is some pending buffer, so this function is also used in order
+ * to implement rioConnsetFlush(). */
+static size_t rioConnsetWrite(rio *r, const void *buf, size_t len) {
+    ssize_t retval;
+    int j;
+    unsigned char *p = (unsigned char *)buf;
+    int doflush = (buf == NULL && len == 0);
+
+    /* To start we always append to our buffer. If it gets larger than
+     * a given size, we actually write to the sockets. */
+    if (len) {
+        r->io.connset.buf = sdscatlen(r->io.connset.buf, buf, len);
+        len = 0; /* Prevent entering the while below if we don't flush. */
+        if (sdslen(r->io.connset.buf) > PROTO_IOBUF_LEN) doflush = 1;
+    }
+
+    if (doflush) {
+        p = (unsigned char *)r->io.connset.buf;
+        len = sdslen(r->io.connset.buf);
+    }
+
+    /* Write in little chunks so that when there are big writes we
+     * parallelize while the kernel is sending data in background to
+     * the TCP socket. */
+    while (len) {
+        size_t count = len < RIO_CONNSET_WRITE_MAX_CHUNK_SIZE ? len : RIO_CONNSET_WRITE_MAX_CHUNK_SIZE;
+        int broken = 0;
+        for (j = 0; j < r->io.connset.numconns; j++) {
+            if (r->io.connset.state[j] != 0) {
+                /* Skip FDs already in error. */
+                broken++;
+                continue;
+            }
+
+            /* Make sure to write 'count' bytes to the socket regardless
+             * of short writes. */
+            size_t nwritten = 0;
+            while (nwritten != count) {
+                retval = connWrite(r->io.connset.conns[j], p + nwritten, count - nwritten);
+                if (retval <= 0) {
+                    /* With blocking sockets, which is the sole user of this
+                     * rio target, EWOULDBLOCK is returned only because of
+                     * the SO_SNDTIMEO socket option, so we translate the error
+                     * into one more recognizable by the user. */
+                    if (retval == -1 && errno == EWOULDBLOCK) errno = ETIMEDOUT;
+                    break;
+                }
+                /* Count bytes actually written to this connection, including a
+                 * partial write before an error. */
+                r->io.connset.net_output_bytes += retval;
+                nwritten += retval;
+            }
+
+            if (nwritten != count) {
+                /* Mark this FD as broken. */
+                r->io.connset.state[j] = errno;
+                if (r->io.connset.state[j] == 0) r->io.connset.state[j] = EIO;
+            }
+        }
+        if (broken == r->io.connset.numconns) return 0; /* All the FDs in error. */
+        p += count;
+        len -= count;
+        r->io.connset.pos += count;
+    }
+
+    if (doflush) sdsclear(r->io.connset.buf);
+    return 1;
+}
+
+/* Returns 1 or 0 for success/failure. */
+static size_t rioConnsetRead(rio *r, void *buf, size_t len) {
+    UNUSED(r);
+    UNUSED(buf);
+    UNUSED(len);
+    return 0; /* Error, this target does not support reading. */
+}
+
+/* Returns read/write position in file. */
+static off_t rioConnsetTell(rio *r) {
+    return r->io.connset.pos;
+}
+
+/* Flushes any buffer to target device if applicable. Returns 1 on success
+ * and 0 on failures. */
+static int rioConnsetFlush(rio *r) {
+    /* Our flush is implemented by the write method, that recognizes a
+     * buffer set to NULL with a count of zero as a flush request. */
+    return rioConnsetWrite(r, NULL, 0);
+}
+
+static const rio rioConnsetIO = {
+    .read = rioConnsetRead,
+    .write = rioConnsetWrite,
+    .tell = rioConnsetTell,
+    .flush = rioConnsetFlush,
+    .read_some = NULL,
+    .update_cksum = NULL,
+    .cksum = 0,
+    .flags = 0,
+    .processed_bytes = 0,
+    .max_processing_chunk = 0,
+    .io = {{NULL, 0}},
+};
+
+void rioInitWithConnset(rio *r, connection **conns, int numconns) {
+    *r = rioConnsetIO;
+    r->io.connset.conns = zmalloc(sizeof(connection *) * numconns);
+    r->io.connset.state = zmalloc(sizeof(int) * numconns);
+    for (int i = 0; i < numconns; i++) {
+        r->io.connset.conns[i] = conns[i];
+        r->io.connset.state[i] = 0;
+    }
+    r->io.connset.numconns = numconns;
+    r->io.connset.pos = 0;
+    r->io.connset.buf = sdsempty();
+    r->io.connset.net_output_bytes = 0;
+}
+
+/* release the rio stream. */
+void rioFreeConnset(rio *r) {
+    zfree(r->io.connset.conns);
+    zfree(r->io.connset.state);
+    sdsfree(r->io.connset.buf);
+}
+
+/* Check the type of rio. */
+uint8_t rioCheckType(rio *r) {
+    if (r->read == rioFileRead) {
+        return RIO_TYPE_FILE;
+    } else if (r->read == rioBufferRead) {
+        return RIO_TYPE_BUFFER;
+    } else if (r->read == rioConnRead) {
+        return RIO_TYPE_CONN;
+    } else if (r->read == rioFdRead) {
+        return RIO_TYPE_FD;
+    } else if (r->read == rioConnsetRead) {
+        return RIO_TYPE_CONNSET;
+    }
+    return 0;
+}
+
+void rioFreeConnectionFromConnset(rio *r, connection *conn_to_free) {
+    for (int i = 0; i < r->io.connset.numconns; i++) {
+        if (r->io.connset.conns[i] == conn_to_free) {
+            int last = --r->io.connset.numconns;
+            r->io.connset.conns[i] = r->io.connset.conns[last];
+            r->io.connset.state[i] = r->io.connset.state[last];
+            /* The connset only borrows conns; the owning client frees them on
+             * the main thread. Don't touch refs or close here. */
+            return;
+        }
+    }
+}
+
+/* Return the connset error state (errno) for conn, or 0 if healthy/not found. */
+int rioConnsetConnErrno(rio *r, connection *conn) {
+    for (int i = 0; i < r->io.connset.numconns; i++) {
+        if (r->io.connset.conns[i] == conn) return r->io.connset.state[i];
+    }
+    return 0;
 }

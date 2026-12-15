@@ -1,6 +1,6 @@
 /* tracking.c - Client side caching: keys tracking and invalidation
  *
- * Copyright (c) 2019, Salvatore Sanfilippo <antirez at gmail dot com>
+ * Copyright (c) 2019, Redis Ltd.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -43,9 +43,11 @@
  * them when invalidation messages are received. */
 rax *TrackingTable = NULL;
 rax *PrefixTable = NULL;
+rax *PrefixesToBroadcast = NULL;      /* Prefixes with keys modified in the current
+                                         event loop cycle. */
 uint64_t TrackingTableTotalItems = 0; /* Total number of IDs stored across
                                          the whole tracking table. This gives
-                                         an hint about the total memory we
+                                         a hint about the total memory we
                                          are using server side for CSC. */
 robj *TrackingChannelName;
 
@@ -61,15 +63,15 @@ typedef struct bcastState {
 /* Remove the tracking state from the client 'c'. Note that there is not much
  * to do for us here, if not to decrement the counter of the clients in
  * tracking mode, because we just store the ID of the client in the tracking
- * table, so we'll remove the ID reference in a lazy way. Otherwise when a
+ * table, so we'll remove the ID reference in a lazy way. Otherwise, when a
  * client with many entries in the table is removed, it would cost a lot of
  * time to do the cleanup. */
 void disableTracking(client *c) {
     /* If this client is in broadcasting mode, we need to unsubscribe it
      * from all the prefixes it is registered to. */
-    if (c->flags & CLIENT_TRACKING_BCAST) {
+    if (c->flag.tracking_bcast) {
         raxIterator ri;
-        raxStart(&ri, c->client_tracking_prefixes);
+        raxStart(&ri, c->pubsub_data->client_tracking_prefixes);
         raxSeek(&ri, "^", NULL, 0);
         while (raxNext(&ri)) {
             void *result;
@@ -87,15 +89,20 @@ void disableTracking(client *c) {
             }
         }
         raxStop(&ri);
-        raxFree(c->client_tracking_prefixes);
-        c->client_tracking_prefixes = NULL;
+        raxFree(c->pubsub_data->client_tracking_prefixes);
+        c->pubsub_data->client_tracking_prefixes = NULL;
     }
 
     /* Clear flags and adjust the count. */
-    if (c->flags & CLIENT_TRACKING) {
+    if (c->flag.tracking) {
         server.tracking_clients--;
-        c->flags &= ~(CLIENT_TRACKING | CLIENT_TRACKING_BROKEN_REDIR | CLIENT_TRACKING_BCAST | CLIENT_TRACKING_OPTIN |
-                      CLIENT_TRACKING_OPTOUT | CLIENT_TRACKING_CACHING | CLIENT_TRACKING_NOLOOP);
+        c->flag.tracking = 0;
+        c->flag.tracking_broken_redir = 0;
+        c->flag.tracking_bcast = 0;
+        c->flag.tracking_optin = 0;
+        c->flag.tracking_optout = 0;
+        c->flag.tracking_caching = 0;
+        c->flag.tracking_noloop = 0;
     }
 }
 
@@ -107,22 +114,22 @@ static int stringCheckPrefix(unsigned char *s1, size_t s1_len, unsigned char *s2
 /* Check if any of the provided prefixes collide with one another or
  * with an existing prefix for the client. A collision is defined as two
  * prefixes that will emit an invalidation for the same key. If no prefix
- * collision is found, 1 is return, otherwise 0 is returned and the client
+ * collision is found, 1 is return; otherwise, 0 is returned and the client
  * has an error emitted describing the error. */
 int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) {
     for (size_t i = 0; i < numprefix; i++) {
         /* Check input list has no overlap with existing prefixes. */
-        if (c->client_tracking_prefixes) {
+        if (c->pubsub_data->client_tracking_prefixes) {
             raxIterator ri;
-            raxStart(&ri, c->client_tracking_prefixes);
+            raxStart(&ri, c->pubsub_data->client_tracking_prefixes);
             raxSeek(&ri, "^", NULL, 0);
             while (raxNext(&ri)) {
-                if (stringCheckPrefix(ri.key, ri.key_len, prefixes[i]->ptr, sdslen(prefixes[i]->ptr))) {
+                if (stringCheckPrefix(ri.key, ri.key_len, objectGetVal(prefixes[i]), sdslen(objectGetVal(prefixes[i])))) {
                     sds collision = sdsnewlen(ri.key, ri.key_len);
                     addReplyErrorFormat(c,
                                         "Prefix '%s' overlaps with an existing prefix '%s'. "
                                         "Prefixes for a single client must not overlap.",
-                                        (unsigned char *)prefixes[i]->ptr, (unsigned char *)collision);
+                                        (unsigned char *)objectGetVal(prefixes[i]), (unsigned char *)collision);
                     sdsfree(collision);
                     raxStop(&ri);
                     return 0;
@@ -132,13 +139,13 @@ int checkPrefixCollisionsOrReply(client *c, robj **prefixes, size_t numprefix) {
         }
         /* Check input has no overlap with itself. */
         for (size_t j = i + 1; j < numprefix; j++) {
-            if (stringCheckPrefix(prefixes[i]->ptr, sdslen(prefixes[i]->ptr), prefixes[j]->ptr,
-                                  sdslen(prefixes[j]->ptr))) {
+            if (stringCheckPrefix(objectGetVal(prefixes[i]), sdslen(objectGetVal(prefixes[i])), objectGetVal(prefixes[j]),
+                                  sdslen(objectGetVal(prefixes[j])))) {
                 addReplyErrorFormat(c,
                                     "Prefix '%s' overlaps with another provided prefix '%s'. "
                                     "Prefixes for a single client must not overlap.",
-                                    (unsigned char *)prefixes[i]->ptr, (unsigned char *)prefixes[j]->ptr);
-                return i;
+                                    (unsigned char *)objectGetVal(prefixes[i]), (unsigned char *)objectGetVal(prefixes[j]));
+                return 0;
             }
         }
     }
@@ -161,8 +168,8 @@ void enableBcastTrackingForPrefix(client *c, char *prefix, size_t plen) {
         bs = result;
     }
     if (raxTryInsert(bs->clients, (unsigned char *)&c, sizeof(c), NULL, NULL)) {
-        if (c->client_tracking_prefixes == NULL) c->client_tracking_prefixes = raxNew();
-        raxInsert(c->client_tracking_prefixes, (unsigned char *)prefix, plen, NULL, NULL);
+        if (c->pubsub_data->client_tracking_prefixes == NULL) c->pubsub_data->client_tracking_prefixes = raxNew();
+        raxInsert(c->pubsub_data->client_tracking_prefixes, (unsigned char *)prefix, plen, NULL, NULL);
     }
 }
 
@@ -173,33 +180,40 @@ void enableBcastTrackingForPrefix(client *c, char *prefix, size_t plen) {
  * eventually get freed, we'll send a message to the original client to
  * inform it of the condition. Multiple clients can redirect the invalidation
  * messages to the same client ID. */
-void enableTracking(client *c, uint64_t redirect_to, uint64_t options, robj **prefix, size_t numprefix) {
-    if (!(c->flags & CLIENT_TRACKING)) server.tracking_clients++;
-    c->flags |= CLIENT_TRACKING;
-    c->flags &= ~(CLIENT_TRACKING_BROKEN_REDIR | CLIENT_TRACKING_BCAST | CLIENT_TRACKING_OPTIN |
-                  CLIENT_TRACKING_OPTOUT | CLIENT_TRACKING_NOLOOP);
-    c->client_tracking_redirection = redirect_to;
+void enableTracking(client *c, uint64_t redirect_to, struct ClientFlags options, robj **prefix, size_t numprefix) {
+    if (!c->flag.tracking) server.tracking_clients++;
+    c->flag.tracking = 1;
+    c->flag.tracking_broken_redir = 0;
+    c->flag.tracking_bcast = 0;
+    c->flag.tracking_optin = 0;
+    c->flag.tracking_optout = 0;
+    c->flag.tracking_noloop = 0;
+    initClientPubSubData(c);
+    c->pubsub_data->client_tracking_redirection = redirect_to;
 
     /* This may be the first client we ever enable. Create the tracking
      * table if it does not exist. */
     if (TrackingTable == NULL) {
         TrackingTable = raxNew();
         PrefixTable = raxNew();
+        PrefixesToBroadcast = raxNew();
         TrackingChannelName = createStringObject("__redis__:invalidate", 20);
     }
 
     /* For broadcasting, set the list of prefixes in the client. */
-    if (options & CLIENT_TRACKING_BCAST) {
-        c->flags |= CLIENT_TRACKING_BCAST;
+    if (options.tracking_bcast) {
+        c->flag.tracking_bcast = 1;
         if (numprefix == 0) enableBcastTrackingForPrefix(c, "", 0);
         for (size_t j = 0; j < numprefix; j++) {
-            sds sdsprefix = prefix[j]->ptr;
+            sds sdsprefix = objectGetVal(prefix[j]);
             enableBcastTrackingForPrefix(c, sdsprefix, sdslen(sdsprefix));
         }
     }
 
     /* Set the remaining flags that don't need any special handling. */
-    c->flags |= options & (CLIENT_TRACKING_OPTIN | CLIENT_TRACKING_OPTOUT | CLIENT_TRACKING_NOLOOP);
+    c->flag.tracking_optin = options.tracking_optin;
+    c->flag.tracking_optout = options.tracking_optout;
+    c->flag.tracking_noloop = options.tracking_noloop;
 }
 
 /* This function is called after the execution of a readonly command in the
@@ -211,13 +225,14 @@ void enableTracking(client *c, uint64_t redirect_to, uint64_t options, robj **pr
 void trackingRememberKeys(client *tracking, client *executing) {
     /* Return if we are in optin/out mode and the right CACHING command
      * was/wasn't given in order to modify the default behavior. */
-    uint64_t optin = tracking->flags & CLIENT_TRACKING_OPTIN;
-    uint64_t optout = tracking->flags & CLIENT_TRACKING_OPTOUT;
-    uint64_t caching_given = tracking->flags & CLIENT_TRACKING_CACHING;
+    uint64_t optin = tracking->flag.tracking_optin;
+    uint64_t optout = tracking->flag.tracking_optout;
+    uint64_t caching_given = tracking->flag.tracking_caching;
     if ((optin && !caching_given) || (optout && caching_given)) return;
 
-    getKeysResult result = GETKEYS_RESULT_INIT;
-    int numkeys = getKeysFromCommand(executing->cmd, executing->argv, executing->argc, &result);
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int numkeys = getKeysFromCommandWithSpecs(executing->cmd, executing->argv, executing->argc, GET_KEYSPEC_DEFAULT, &result);
     if (!numkeys) {
         getKeysFreeResult(&result);
         return;
@@ -233,7 +248,7 @@ void trackingRememberKeys(client *tracking, client *executing) {
 
     for (int j = 0; j < numkeys; j++) {
         int idx = keys[j].pos;
-        sds sdskey = executing->argv[idx]->ptr;
+        sds sdskey = objectGetVal(executing->argv[idx]);
         void *result;
         rax *ids;
         if (!raxFind(TrackingTable, (unsigned char *)sdskey, sdslen(sdskey), &result)) {
@@ -249,6 +264,12 @@ void trackingRememberKeys(client *tracking, client *executing) {
     getKeysFreeResult(&result);
 }
 
+/* Under reply blocking, the replication offset of the write the messages
+ * sent now are about (LLONG_MAX: the current execution unit, not stamped
+ * yet), else -1. The message is held at it in the receiving client's output
+ * like a reply, see replyBlockingHoldPush(). */
+static long long tracking_push_hold_offset = -1;
+
 /* Given a key name, this function sends an invalidation message in the
  * proper channel (depending on RESP version: PubSub or Push message) and
  * to the proper client (in case of redirection), in the context of the
@@ -262,49 +283,51 @@ void trackingRememberKeys(client *tracking, client *executing) {
  * - Following a flush command, to send a single RESP NULL to indicate
  *   that all keys are now invalid. */
 void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
-    uint64_t old_flags = c->flags;
-    c->flags |= CLIENT_PUSHING;
+    struct ClientFlags old_flags = c->flag;
+    c->flag.pushing = 1;
 
     int using_redirection = 0;
-    if (c->client_tracking_redirection) {
-        client *redir = lookupClientByID(c->client_tracking_redirection);
-        if (!redir) {
-            c->flags |= CLIENT_TRACKING_BROKEN_REDIR;
+    if (c->pubsub_data->client_tracking_redirection) {
+        client *redir = lookupClientByID(c->pubsub_data->client_tracking_redirection);
+        if (!redir || redir->flag.close_after_reply || redir->flag.close_asap) {
+            c->flag.tracking_broken_redir = 1;
             /* We need to signal to the original connection that we
              * are unable to send invalidation messages to the redirected
              * connection, because the client no longer exist. */
             if (c->resp > 2) {
                 addReplyPushLen(c, 2);
                 addReplyBulkCBuffer(c, "tracking-redir-broken", 21);
-                addReplyLongLong(c, c->client_tracking_redirection);
+                addReplyLongLong(c, c->pubsub_data->client_tracking_redirection);
             }
-            if (!(old_flags & CLIENT_PUSHING)) c->flags &= ~CLIENT_PUSHING;
+            if (!old_flags.pushing) c->flag.pushing = 0;
             return;
         }
-        if (!(old_flags & CLIENT_PUSHING)) c->flags &= ~CLIENT_PUSHING;
+        if (!old_flags.pushing) c->flag.pushing = 0;
         c = redir;
         using_redirection = 1;
-        old_flags = c->flags;
-        c->flags |= CLIENT_PUSHING;
+        old_flags = c->flag;
+        c->flag.pushing = 1;
     }
 
     /* Only send such info for clients in RESP version 3 or more. However
      * if redirection is active, and the connection we redirect to is
      * in Pub/Sub mode, we can support the feature with RESP 2 as well,
      * by sending Pub/Sub messages in the __redis__:invalidate channel. */
+    preExecutionOffsetPosition hold_pos = {0};
+    if (tracking_push_hold_offset != -1) replyBlockingBeforePush(c, &hold_pos);
     if (c->resp > 2) {
         addReplyPushLen(c, 2);
         addReplyBulkCBuffer(c, "invalidate", 10);
-    } else if (using_redirection && c->flags & CLIENT_PUBSUB) {
+    } else if (using_redirection && c->flag.pubsub) {
         /* We use a static object to speedup things, however we assume
          * that addReplyPubsubMessage() will not take a reference. */
         addReplyPubsubMessage(c, TrackingChannelName, NULL, shared.messagebulk);
     } else {
-        /* If are here, the client is not using RESP3, nor is
+        /* If are here, the client is neither using RESP3, nor is
          * redirecting to another client. We can't send anything to
          * it since RESP2 does not support push messages in the same
          * connection. */
-        if (!(old_flags & CLIENT_PUSHING)) c->flags &= ~CLIENT_PUSHING;
+        if (!old_flags.pushing) c->flag.pushing = 0;
         return;
     }
 
@@ -315,8 +338,27 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
         addReplyArrayLen(c, 1);
         addReplyBulkCBuffer(c, keyname, keylen);
     }
+    replyBlockingHoldPush(c, &hold_pos, tracking_push_hold_offset);
     updateClientMemUsageAndBucket(c);
-    if (!(old_flags & CLIENT_PUSHING)) c->flags &= ~CLIENT_PUSHING;
+    if (!old_flags.pushing) c->flag.pushing = 0;
+}
+
+typedef struct rememberKeyContext {
+    client *c;
+    char *keyname;
+    size_t keylen;
+} rememberKeyContext;
+
+static int trackingRememberKeyForPrefix(size_t prefix_len, void *data, void *context) {
+    rememberKeyContext *ctx = context;
+    bcastState *bs = data;
+    raxTryInsert(PrefixesToBroadcast, (unsigned char *)ctx->keyname, prefix_len, NULL, NULL);
+    /* We insert the client pointer as associated value in the radix
+     * tree. This way we know who was the client that did the last
+     * change to the key, and can avoid sending the notification in the
+     * case the client is in NOLOOP mode. */
+    raxInsert(bs->keys, (unsigned char *)ctx->keyname, ctx->keylen, ctx->c, NULL);
+    return 1;
 }
 
 /* This function is called when a key is modified in the server and in the case
@@ -326,20 +368,8 @@ void sendTrackingMessage(client *c, char *keyname, size_t keylen, int proto) {
  * return to the event loop, we'll send invalidation messages to the
  * clients subscribed to each prefix. */
 void trackingRememberKeyToBroadcast(client *c, char *keyname, size_t keylen) {
-    raxIterator ri;
-    raxStart(&ri, PrefixTable);
-    raxSeek(&ri, "^", NULL, 0);
-    while (raxNext(&ri)) {
-        if (ri.key_len > keylen) continue;
-        if (ri.key_len != 0 && memcmp(ri.key, keyname, ri.key_len) != 0) continue;
-        bcastState *bs = ri.data;
-        /* We insert the client pointer as associated value in the radix
-         * tree. This way we know who was the client that did the last
-         * change to the key, and can avoid sending the notification in the
-         * case the client is in NOLOOP mode. */
-        raxInsert(bs->keys, (unsigned char *)keyname, keylen, c, NULL);
-    }
-    raxStop(&ri);
+    rememberKeyContext ctx = {c, keyname, keylen};
+    raxForEachPrefix(PrefixTable, (unsigned char *)keyname, keylen, trackingRememberKeyForPrefix, &ctx);
 }
 
 /* This function is called from signalModifiedKey() or other places in the server
@@ -361,8 +391,8 @@ void trackingRememberKeyToBroadcast(client *c, char *keyname, size_t keylen) {
 void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
     if (TrackingTable == NULL) return;
 
-    unsigned char *key = (unsigned char *)keyobj->ptr;
-    size_t keylen = sdslen(keyobj->ptr);
+    unsigned char *key = (unsigned char *)objectGetVal(keyobj);
+    size_t keylen = sdslen(objectGetVal(keyobj));
 
     if (bcast && raxSize(PrefixTable) > 0) trackingRememberKeyToBroadcast(c, (char *)key, keylen);
 
@@ -382,24 +412,24 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
          * previously the client was not in BCAST mode. This can happen if
          * TRACKING is enabled normally, and then the client switches to
          * BCAST mode. */
-        if (target == NULL || !(target->flags & CLIENT_TRACKING) || target->flags & CLIENT_TRACKING_BCAST) {
+        if (target == NULL || !(target->flag.tracking) || target->flag.tracking_bcast) {
             continue;
         }
 
         /* If the client enabled the NOLOOP mode, don't send notifications
          * about keys changed by the client itself. */
-        if (target->flags & CLIENT_TRACKING_NOLOOP && target == server.current_client) {
+        if (target->flag.tracking_noloop && target == server.current_client) {
             continue;
         }
 
         /* If target is current client and it's executing a command, we need schedule key invalidation.
          * As the invalidation messages may be interleaved with command
          * response and should after command response. */
-        if (target == server.current_client && (server.current_client->flags & CLIENT_EXECUTING_COMMAND)) {
+        if (target == server.current_client && (server.current_client->flag.executing_command)) {
             incrRefCount(keyobj);
             listAddNodeTail(server.tracking_pending_keys, keyobj);
         } else {
-            sendTrackingMessage(target, (char *)keyobj->ptr, sdslen(keyobj->ptr), 0);
+            sendTrackingMessage(target, (char *)objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), 0);
         }
     }
     raxStop(&ri);
@@ -409,6 +439,14 @@ void trackingInvalidateKey(client *c, robj *keyobj, int bcast) {
     TrackingTableTotalItems -= raxSize(ids);
     raxFree(ids);
     raxRemove(TrackingTable, (unsigned char *)key, keylen, NULL);
+}
+
+/* Whether any tracking (client-side-caching) key invalidation is pending
+ * flush. A tiny accessor over server.tracking_pending_keys rather than
+ * having callers reach into the list themselves, so this file stays the
+ * sole owner of how pending invalidations are tracked. */
+bool trackingHasPendingKeyInvalidations(void) {
+    return listLength(server.tracking_pending_keys) > 0;
 }
 
 void trackingHandlePendingKeyInvalidations(void) {
@@ -428,10 +466,10 @@ void trackingHandlePendingKeyInvalidations(void) {
          * message only when current_client is still alive */
         if (server.current_client != NULL) {
             if (key != NULL) {
-                sendTrackingMessage(server.current_client, (char *)key->ptr, sdslen(key->ptr), 0);
+                sendTrackingMessage(server.current_client, (char *)objectGetVal(key), sdslen(objectGetVal(key)), 0);
             } else {
-                sendTrackingMessage(server.current_client, shared.null[server.current_client->resp]->ptr,
-                                    sdslen(shared.null[server.current_client->resp]->ptr), 1);
+                sendTrackingMessage(server.current_client, objectGetVal(shared.null[server.current_client->resp]),
+                                    sdslen(objectGetVal(shared.null[server.current_client->resp])), 1);
             }
         }
         if (key != NULL) decrRefCount(key);
@@ -462,12 +500,12 @@ void trackingInvalidateKeysOnFlush(int async) {
         listRewind(server.clients, &li);
         while ((ln = listNext(&li)) != NULL) {
             client *c = listNodeValue(ln);
-            if (c->flags & CLIENT_TRACKING) {
+            if (c->flag.tracking) {
                 if (c == server.current_client) {
                     /* We use a special NULL to indicate that we should send null */
                     listAddNodeTail(server.tracking_pending_keys, NULL);
                 } else {
-                    sendTrackingMessage(c, shared.null[c->resp]->ptr, sdslen(shared.null[c->resp]->ptr), 1);
+                    sendTrackingMessage(c, objectGetVal(shared.null[c->resp]), sdslen(objectGetVal(shared.null[c->resp])), 1);
                 }
             }
         }
@@ -484,6 +522,29 @@ void trackingInvalidateKeysOnFlush(int async) {
         TrackingTableTotalItems = 0;
     }
 }
+
+/* Reply blocking: the invalidations of a write that is not durable yet are
+ * written now, as stock Valkey does, but held in each receiving client's
+ * output at the write's offset, exactly like a reply. A client that reads the
+ * key after the write gets the invalidation first and the new value after it,
+ * and neither is sent before the write is durable. The offset is not known
+ * until the execution unit has propagated, so they are held at the
+ * placeholder, which the end of the unit stamps. */
+void trackingInvalidateKeyHeld(client *c, robj *keyobj) {
+    tracking_push_hold_offset = LLONG_MAX;
+    trackingInvalidateKey(c, keyobj, 1);
+    tracking_push_hold_offset = -1;
+}
+
+void trackingInvalidateKeysOnFlushHeld(int async) {
+    tracking_push_hold_offset = LLONG_MAX;
+    trackingInvalidateKeysOnFlush(async);
+    tracking_push_hold_offset = -1;
+}
+
+/* Maximum time in microseconds a single call to trackingLimitUsedSlots()
+ * spends invalidating keys. */
+#define TRACKING_EVICTION_TIME_LIMIT_US 500
 
 /* Tracking forces the server to remember information about which client may have
  * certain keys. In workloads where there are a lot of reads, but keys are
@@ -509,6 +570,8 @@ void trackingLimitUsedSlots(void) {
      * we do here is proportional to the number of times we entered this
      * function and found that we are still over the limit. */
     int effort = 100 * (timeout_counter + 1);
+    monotime timer;
+    elapsedStart(&timer);
 
     /* We just remove one key after another by using a random walk. */
     raxIterator ri;
@@ -526,12 +589,209 @@ void trackingLimitUsedSlots(void) {
             raxStop(&ri);
             return; /* Return ASAP: we are again under the limit. */
         }
+        /* A key can be tracked by any number of clients, so the number of
+         * keys does not bound the work. Stop on time as well, the next calls
+         * continue the eviction. */
+        if (elapsedUs(timer) > TRACKING_EVICTION_TIME_LIMIT_US) break;
     }
 
     /* If we reach this point, we were not able to go under the configured
      * limit using the maximum effort we had for this run. */
     raxStop(&ri);
     timeout_counter++;
+}
+
+/* Time budget for one scheduled sweep step, the guardrails for the adaptive
+ * sweep period (see trackingSweepDeadClients below), and how many liveness
+ * checks a step performs between reads of the monotonic clock. */
+#define TRACKING_SWEEP_TIME_BUDGET_US 100
+#define TRACKING_SWEEP_MIN_PERIOD_MS 100
+#define TRACKING_SWEEP_MAX_PERIOD_MS 60000
+#define TRACKING_SWEEP_CHECKS_PER_CLOCK 16
+
+/* Resume point of an incremental walk over the tracking table (used by both
+ * the dead-ID sweep and the defrag stage): an sds copy of the last visited
+ * outer key (NULL = start of a new pass) and, when the walk stopped inside
+ * that key's inner radix tree, the last visited client ID within it. Copies
+ * rather than iterator pointers: removals may invalidate the iterator and
+ * the key memory it points to. */
+typedef struct {
+    sds key;
+    uint64_t id;
+    bool in_key;
+} tracking_cursor;
+
+static void resetCursor(tracking_cursor *cursor) {
+    if (cursor->key != NULL) {
+        sdsfree(cursor->key);
+        cursor->key = NULL;
+    }
+    cursor->in_key = false;
+}
+
+/* One bounded step of a table-wide sweep reclaiming disconnected clients'
+ * IDs. The lazy path (trackingInvalidateKey) only reclaims IDs when their
+ * key is modified, so dead IDs on never-modified keys would leak forever;
+ * cleaning up on disconnect instead would break that path's O(1) guarantee.
+ * The resume cursor is a (key, id) pair so a single heavily-tracked key
+ * cannot blow the per-step budget.
+ *
+ * Stops at the 'endtime' monotonic deadline. An 'endtime' of 0 means no
+ * deadline: the step is a complete pass over the table from the beginning,
+ * regardless of where a previous bounded step stopped. Sets '*removed' (may
+ * be NULL) to this step's removal count on every return path, so callers
+ * need not pre-initialize it. Returns 1 when the pass reached the end of the
+ * table, 0 when it stopped on the deadline.
+ *
+ * An ID is removed only if lookupClientByID(id) == NULL; IDs are never
+ * reused, so a connected client's ID never is. Keys whose inner radix tree
+ * becomes empty are removed silently - nobody tracks them, so no
+ * invalidation is owed. */
+int trackingSweepStep(monotime endtime, uint64_t *removed) {
+    static tracking_cursor sweep_cursor;
+
+    if (removed) *removed = 0;
+
+    if (TrackingTable == NULL) {
+        resetCursor(&sweep_cursor);
+        return 1;
+    }
+    if (endtime == 0) resetCursor(&sweep_cursor);
+
+    unsigned int checks_since_clock = 0;
+    bool out_of_time = false;
+
+    raxIterator ri;
+    raxStart(&ri, TrackingTable);
+    if (sweep_cursor.key == NULL) {
+        raxSeek(&ri, "^", NULL, 0);
+    } else if (sweep_cursor.in_key) {
+        /* The previous call stopped inside the cursor key's inner radix tree:
+         * revisit the same key to finish it. ">=" also handles the key having
+         * been removed since (we then continue from the next key). */
+        raxSeek(&ri, ">=", (unsigned char *)sweep_cursor.key, sdslen(sweep_cursor.key));
+    } else {
+        /* Resume strictly after the last fully-processed key. Using ">" is
+         * safe even if that key was removed since the previous invocation. */
+        raxSeek(&ri, ">", (unsigned char *)sweep_cursor.key, sdslen(sweep_cursor.key));
+    }
+
+    while (!out_of_time && raxNext(&ri)) {
+        rax *ids = ri.data;
+
+        /* Resume mid-key only if this is the exact key the previous call
+         * stopped in; it may have been removed (and the seek landed on its
+         * successor), in which case we start from the first ID. */
+        bool resume_mid = sweep_cursor.in_key && sweep_cursor.key != NULL && ri.key_len == sdslen(sweep_cursor.key) &&
+                          memcmp(ri.key, sweep_cursor.key, ri.key_len) == 0;
+        sweep_cursor.in_key = false;
+
+        raxIterator idi;
+        raxStart(&idi, ids);
+        if (resume_mid) {
+            raxSeek(&idi, ">", (unsigned char *)&sweep_cursor.id, sizeof(sweep_cursor.id));
+        } else {
+            raxSeek(&idi, "^", NULL, 0);
+        }
+        while (raxNext(&idi)) {
+            uint64_t id;
+            memcpy(&id, idi.key, sizeof(id));
+            /* Only a NULL lookup means the client is gone; a still-connected
+             * client is always preserved. */
+            if (lookupClientByID(id) == NULL) {
+                raxRemove(ids, (unsigned char *)&id, sizeof(id), NULL);
+                TrackingTableTotalItems--;
+                if (removed) (*removed)++;
+                /* The removal invalidated the iterator: re-seek past the
+                 * removed ID, as the stream trimming code does. */
+                raxSeek(&idi, ">=", (unsigned char *)&id, sizeof(id));
+            }
+            /* Check the deadline on a throttled cadence: reading the
+             * monotonic clock for every ID would cost more than the liveness
+             * check itself. */
+            if (endtime != 0 && ++checks_since_clock >= TRACKING_SWEEP_CHECKS_PER_CLOCK) {
+                checks_since_clock = 0;
+                if (getMonotonicUs() >= endtime) {
+                    /* Out of time: save the resume point (the only time the
+                     * key is copied). ">" on the saved ID is correct whether
+                     * or not we just removed it. */
+                    out_of_time = true;
+                    sdsfree(sweep_cursor.key);
+                    sweep_cursor.key = sdsnewlen(ri.key, ri.key_len);
+                    sweep_cursor.id = id;
+                    sweep_cursor.in_key = true;
+                    break;
+                }
+            }
+        }
+        raxStop(&idi);
+
+        /* Inner tree drained: reclaim the key right away, then re-seek the
+         * outer iterator past it. ri.key is the iterator's own copy of the
+         * key, so it stays valid across the removal (as in streamTrim). If
+         * we also just ran out of time inside this key, the saved cursor now
+         * names a key that no longer exists: resume after it, not inside. */
+        if (raxSize(ids) == 0) {
+            raxFree(ids);
+            raxRemove(TrackingTable, ri.key, ri.key_len, NULL);
+            raxSeek(&ri, ">=", ri.key, ri.key_len);
+            sweep_cursor.in_key = false;
+        }
+    }
+
+    /* raxEOF is true only if the iterator was exhausted (we reached the end of
+     * the table), as opposed to stopping on the deadline. */
+    bool reached_end = raxEOF(&ri) != 0;
+    raxStop(&ri);
+
+    /* Full pass complete: restart from the beginning next time. */
+    if (reached_end) resetCursor(&sweep_cursor);
+    return reached_end;
+}
+
+/* Synchronously sweep the whole table. Driven by DEBUG SWEEP-TRACKING-TABLE;
+ * unbounded by design, debug only. */
+void trackingSweepFull(void) {
+    trackingSweepStep(0, NULL);
+}
+
+/* Scheduled entry point, called on every serverCron tick. Runs one
+ * TRACKING_SWEEP_TIME_BUDGET_US step on an adaptive period: halved when a
+ * step reclaims something, doubled when it finds nothing, clamped to
+ * [TRACKING_SWEEP_MIN_PERIOD_MS, TRACKING_SWEEP_MAX_PERIOD_MS] and starting
+ * at the slow end - a quiet server pays one 100us scan per minute, a burst
+ * of disconnects quickly ramps reclamation up.
+ *
+ * Deliberately not gated on server.tracking_clients: the leak's typical
+ * shape is a table full of dead IDs after every tracking client has
+ * disconnected. It does bail out while the table itself doesn't exist
+ * (tracking never enabled, or torn down), since there is nothing to sweep. */
+void trackingSweepDeadClients(void) {
+    /* When the next step is due, and the current adaptive period. */
+    static monotime next_run = 0;
+    static int period_ms = TRACKING_SWEEP_MAX_PERIOD_MS;
+
+    if (TrackingTable == NULL) {
+        /* Nothing to sweep; start from the slow end again if a table appears. */
+        next_run = 0;
+        period_ms = TRACKING_SWEEP_MAX_PERIOD_MS;
+        return;
+    }
+
+    monotime now = getMonotonicUs();
+    if (now < next_run) return;
+
+    uint64_t removed;
+    trackingSweepStep(now + TRACKING_SWEEP_TIME_BUDGET_US, &removed);
+
+    if (removed > 0) {
+        period_ms /= 2;
+        if (period_ms < TRACKING_SWEEP_MIN_PERIOD_MS) period_ms = TRACKING_SWEEP_MIN_PERIOD_MS;
+    } else {
+        period_ms *= 2;
+        if (period_ms > TRACKING_SWEEP_MAX_PERIOD_MS) period_ms = TRACKING_SWEEP_MAX_PERIOD_MS;
+    }
+    next_run = now + period_ms * 1000;
 }
 
 /* Generate RESP for an array containing all the key names
@@ -589,14 +849,22 @@ void trackingBroadcastInvalidationMessages(void) {
     raxIterator ri, ri2;
 
     /* Return ASAP if there is nothing to do here. */
-    if (TrackingTable == NULL || !server.tracking_clients) return;
+    if (TrackingTable == NULL || raxSize(PrefixesToBroadcast) == 0) return;
 
-    raxStart(&ri, PrefixTable);
+    /* Under reply blocking the keys were changed by writes that may not be
+     * durable yet. They all propagated before we got here (beforeSleep), so
+     * hold the messages at the current offset, as a reply would be. */
+    if (isPrimaryReplyBlockingEnabled()) tracking_push_hold_offset = server.primary_repl_offset;
+
+    raxStart(&ri, PrefixesToBroadcast);
     raxSeek(&ri, "^", NULL, 0);
 
     /* For each prefix... */
     while (raxNext(&ri)) {
-        bcastState *bs = ri.data;
+        void *result;
+        /* The prefix is gone if its last client stopped tracking it. */
+        if (!raxFind(PrefixTable, ri.key, ri.key_len, &result)) continue;
+        bcastState *bs = result;
 
         if (raxSize(bs->keys)) {
             /* Generate the common protocol for all the clients that are
@@ -609,7 +877,7 @@ void trackingBroadcastInvalidationMessages(void) {
             while (raxNext(&ri2)) {
                 client *c;
                 memcpy(&c, ri2.key, sizeof(c));
-                if (c->flags & CLIENT_TRACKING_NOLOOP) {
+                if (c->flag.tracking_noloop) {
                     /* This client may have certain keys excluded. */
                     sds adhoc = trackingBuildBroadcastReply(c, bs->keys);
                     if (adhoc) {
@@ -631,6 +899,9 @@ void trackingBroadcastInvalidationMessages(void) {
         bs->keys = raxNew();
     }
     raxStop(&ri);
+    raxFree(PrefixesToBroadcast);
+    PrefixesToBroadcast = raxNew();
+    tracking_push_hold_offset = -1;
 }
 
 /* This is just used in order to access the amount of used slots in the
@@ -642,6 +913,183 @@ uint64_t trackingGetTotalItems(void) {
 uint64_t trackingGetTotalKeys(void) {
     if (TrackingTable == NULL) return 0;
     return raxSize(TrackingTable);
+}
+
+/* Defrag callback for radix tree iterator, called for each node,
+ * used in order to defrag the nodes allocations. */
+static int defragRaxNode(raxNode **noderef) {
+    raxNode *newnode = activeDefragAlloc(*noderef);
+    if (newnode) {
+        *noderef = newnode;
+        return 1;
+    }
+    return 0;
+}
+
+/* Incrementally defragment the client-side-caching tracking table; driven
+ * by the tracking-table stage in defrag.c.
+ *
+ * The table can hold up to tracking-table-max-keys entries, each owning an
+ * inner radix tree, and a single never-modified key can accumulate an
+ * unbounded number of (dead) client IDs, so a synchronous pass over either
+ * dimension could stall the event loop. Like the kvstore defrag stages, the
+ * walk is cursor-based, but the cursor is a (key, client-ID) pair so it can
+ * stop and resume inside one key's inner tree. Inner radix trees hold
+ * client IDs as keys with no data values, so only their struct and nodes
+ * need relocation.
+ *
+ * Returns 0 to be resumed from the exact ID it stopped at, 1 when the pass
+ * over the table is complete (or there is nothing to defrag). Called with
+ * endtime == 0 to reset the resume state at the start of a defrag cycle. */
+int defragTrackingTable(monotime endtime) {
+    static tracking_cursor defrag_cursor;
+    /* Whether the outer rax struct and head node have been relocated in the
+     * current pass. */
+    static bool initialized = false;
+
+    if (endtime == 0) {
+        /* Required initialization at the start of each defrag cycle. */
+        resetCursor(&defrag_cursor);
+        initialized = false;
+        return 0;
+    }
+
+    /* Tracking may never have been enabled, or may have been torn down (e.g.
+     * by a flush) mid-cycle; either way there is nothing left to defrag. */
+    if (TrackingTable == NULL) {
+        resetCursor(&defrag_cursor);
+        initialized = false;
+        return 1;
+    }
+
+    /* Relocate the outer rax struct and its head node once per pass. If the
+     * table is freed AND recreated between invocations (flush followed by new
+     * tracking activity), 'initialized' stays set, so the new outer struct is
+     * not relocated until the next pass; its keys are still walked and their
+     * inner radix trees still defragged below. That one-pass gap is accepted
+     * to keep the resume logic simple. */
+    rax *rt = TrackingTable;
+    if (!initialized) {
+        rax *newrt = activeDefragAlloc(rt);
+        if (newrt) {
+            TrackingTable = newrt;
+            rt = newrt;
+        }
+        defragRaxNode(&rt->head);
+        initialized = true;
+    }
+
+    raxIterator ri;
+    raxStart(&ri, rt);
+    if (defrag_cursor.key == NULL) {
+        /* Fresh pass: assign the node callback before the seek so the nodes
+         * walked before the first key are covered too. */
+        ri.node_cb = defragRaxNode;
+        raxSeek(&ri, "^", NULL, 0);
+    } else {
+        /* Resume at the cursor key itself when the deadline hit inside its
+         * inner radix tree, or strictly after it otherwise. Assign the node
+         * callback after the seek so nodes on the path to the cursor key (already
+         * defragged on the invocation that walked them) aren't re-walked.
+         * Both seeks are safe even if the cursor key was removed since. */
+        raxSeek(&ri, defrag_cursor.in_key ? ">=" : ">", (unsigned char *)defrag_cursor.key, sdslen(defrag_cursor.key));
+        ri.node_cb = defragRaxNode;
+    }
+
+    unsigned int iterations = 0;
+    long long prev_defragged = server.stat_active_defrag_hits;
+    unsigned long long prev_scanned = server.stat_active_defrag_scanned;
+
+    while (raxNext(&ri)) {
+        rax *ids = ri.data;
+
+        /* Resume mid-key only if this is the exact key the deadline hit in;
+         * it may have been removed (and the seek landed on its successor), in
+         * which case we treat the landed-on key as freshly started. */
+        bool resume_mid =
+            defrag_cursor.in_key && defrag_cursor.key != NULL && ri.key_len == sdslen(defrag_cursor.key) && memcmp(ri.key, defrag_cursor.key, ri.key_len) == 0;
+        defrag_cursor.in_key = false;
+
+        /* Starting this key (not resuming): relocate the inner rax struct and
+         * its head node, writing the possibly-moved pointer back to the outer
+         * entry. Node relocations during the walk below never move the rax
+         * struct itself. */
+        if (!resume_mid) {
+            rax *newids = activeDefragAlloc(ids);
+            if (newids) raxSetData(ri.node, ri.data = ids = newids);
+            defragRaxNode(&ids->head);
+        }
+
+        raxIterator idi;
+        raxStart(&idi, ids);
+        if (resume_mid) {
+            raxSeek(&idi, ">", (unsigned char *)&defrag_cursor.id, sizeof(defrag_cursor.id));
+            idi.node_cb = defragRaxNode;
+        } else {
+            idi.node_cb = defragRaxNode;
+            raxSeek(&idi, "^", NULL, 0);
+        }
+        while (raxNext(&idi)) {
+            server.stat_active_defrag_scanned++;
+            /* Deadline check inside the inner tree: one tracked key can hold
+             * an unbounded number of (dead) client IDs, so within-key
+             * progress must be interruptible too. */
+            if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+                server.stat_active_defrag_scanned - prev_scanned > 64) {
+                if (getMonotonicUs() >= endtime) {
+                    /* Save the resume point (the only time the key is copied). */
+                    sdsfree(defrag_cursor.key);
+                    defrag_cursor.key = sdsnewlen(ri.key, ri.key_len);
+                    memcpy(&defrag_cursor.id, idi.key, sizeof(defrag_cursor.id));
+                    defrag_cursor.in_key = true;
+                    raxStop(&idi);
+                    raxStop(&ri);
+                    return 0;
+                }
+                iterations = 0;
+                prev_defragged = server.stat_active_defrag_hits;
+                prev_scanned = server.stat_active_defrag_scanned;
+            }
+        }
+        raxStop(&idi);
+
+        /* Between-keys deadline check, mirroring the other stages. */
+        if (++iterations > 16 || server.stat_active_defrag_hits > prev_defragged ||
+            server.stat_active_defrag_scanned - prev_scanned > 64) {
+            if (getMonotonicUs() >= endtime) {
+                /* Resume strictly after this fully-processed key. */
+                sdsfree(defrag_cursor.key);
+                defrag_cursor.key = sdsnewlen(ri.key, ri.key_len);
+                defrag_cursor.in_key = false;
+                raxStop(&ri);
+                return 0;
+            }
+            iterations = 0;
+            prev_defragged = server.stat_active_defrag_hits;
+            prev_scanned = server.stat_active_defrag_scanned;
+        }
+    }
+    raxStop(&ri);
+
+    /* Completed a full pass over the table; reset for the next cycle. */
+    resetCursor(&defrag_cursor);
+    initialized = false;
+    return 1;
+}
+
+/* Unit-test-only accessor (not declared in server.h; the test file forward
+ * declares it): returns the address of the module-private tracking table so
+ * tests can install and inspect a table without a full server. White-box by
+ * nature - tests using it are coupled to tracking.c internals. */
+rax **unitTestOnly_getTrackingTable(void) {
+    return &TrackingTable;
+}
+
+/* Unit-test-only: the number of liveness checks a sweep step performs between
+ * clock reads, so tests can place IDs on a step boundary without duplicating
+ * the constant. */
+int unitTestOnly_trackingSweepChecksPerClock(void) {
+    return TRACKING_SWEEP_CHECKS_PER_CLOCK;
 }
 
 uint64_t trackingGetTotalPrefixes(void) {

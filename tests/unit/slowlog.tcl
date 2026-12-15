@@ -172,17 +172,41 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
         lindex $e 3
     } {sadd set foo {AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA... (1 more bytes)}}
 
-    test {SLOWLOG - EXEC is not logged, just executed commands} {
+    test {SLOWLOG - EXEC is logged alongside slow inner commands} {
         r config set slowlog-log-slower-than 100000
         r slowlog reset
         assert_equal [r slowlog len] 0
         r multi
         r debug sleep 0.2
         r exec
-        assert_equal [r slowlog len] 1
-        set e [lindex [r slowlog get] 0]
-        assert_equal [lindex $e 3] {debug sleep 0.2}
+        assert_equal [r slowlog len] 2
+        set entries [r slowlog get]
+        assert_equal [lindex [lindex $entries 0] 3] {exec}
+        assert_equal [lindex [lindex $entries 1] 3] {debug sleep 0.2}
     } {} {needs:debug}
+
+    test {SLOWLOG - EXEC records total transaction time when inner commands are individually fast} {
+        r config set slowlog-log-slower-than 100000
+        r slowlog reset
+        r multi
+        for {set i 0} {$i < 10} {incr i} {
+            r debug sleep 0.03
+        }
+        r exec
+        set e [lindex [r slowlog get 1] 0]
+        assert_equal [lindex $e 3] {exec}
+        assert {[lindex $e 2] >= 100000}
+    } {} {needs:debug}
+
+    test {SLOWLOG - EXEC is not logged when transaction is below threshold} {
+        r config set slowlog-log-slower-than 100000
+        r slowlog reset
+        r multi
+        r set foo bar
+        r get foo
+        r exec
+        assert_equal [r slowlog len] 0
+    }
 
     test {SLOWLOG - can clean older entries} {
         r client setname lastentry_client
@@ -247,5 +271,43 @@ start_server {tags {"slowlog"} overrides {slowlog-log-slower-than 1000000}} {
         assert_equal 1 [llength [regexp -all -inline (?=BLPOP) [r slowlog get]]]
         
         $rd close
+    }
+
+    foreach is_eval {0 1} {
+        test "SLOWLOG - the commands in script are recorded normally - is_eval: $is_eval" {
+            if {$is_eval == 0} {
+                r function load replace "#!lua name=mylib \n redis.register_function('myfunc', function(KEYS, ARGS) server.call('ping') end)"
+            }
+
+            r client setname test-client
+            r config set slowlog-log-slower-than 0
+            r slowlog reset
+
+            if {$is_eval} {
+                r eval "server.call('ping')" 0
+            } else {
+                r fcall myfunc 0
+            }
+            set slowlog_resp [r slowlog get 2]
+            assert_equal 2 [llength $slowlog_resp]
+
+            # The first one is the script command, and the second one is the ping command executed in the script
+            # Each slowlog contains: id, timestamp, execution time, command array, ip:port, client name
+            set script_cmd [lindex $slowlog_resp 0]
+            set ping_cmd [lindex $slowlog_resp 1]
+
+            # Make sure the command are logged.
+            if {$is_eval} {
+                assert_equal {eval server.call('ping') 0} [lindex $script_cmd 3]
+            } else {
+                assert_equal {fcall myfunc 0} [lindex $script_cmd 3]
+            }
+            assert_equal {ping} [lindex $ping_cmd 3]
+
+            # Make sure the client info are the logged.
+            assert_equal [lindex $script_cmd 4] [lindex $ping_cmd 4]
+            assert_equal {test-client} [lindex $script_cmd 5]
+            assert_equal {test-client} [lindex $ping_cmd 5]
+        }
     }
 }

@@ -10,7 +10,7 @@ proc latency_percentiles_usec {cmd} {
     return [latencyrstat_percentiles $cmd r]
 }
 
-start_server {tags {"info" "external:skip"}} {
+start_server {tags {"info" "external:skip" "debug_defrag:skip"}} {
     start_server {} {
 
         test {latencystats: disable/enable} {
@@ -269,7 +269,7 @@ start_server {tags {"info" "external:skip"}} {
             r client unblock $rd_id error
             assert_error {UNBLOCKED*} {$rd read}
             assert_match {*count=1*} [errorstat UNBLOCKED]
-            assert_match {*calls=1,*,rejected_calls=0,failed_calls=1} [cmdstat blpop]
+            assert_match {*calls=1,*,rejected_calls=1,failed_calls=0} [cmdstat blpop]
             assert_equal [s total_error_replies] 1
             $rd close
         }
@@ -278,21 +278,34 @@ start_server {tags {"info" "external:skip"}} {
             r config resetstat
             for {set j 1} {$j <= 1100} {incr j} {
                 assert_error "$j my error message" {
-                    r eval {return redis.error_reply(string.format('%s my error message', ARGV[1]))} 0 $j
+                    r eval {return server.error_reply(string.format('%s my error message', ARGV[1]))} 0 $j
                 }
             }
-
-            assert_equal [count_log_message 0 "Errorstats stopped adding new errors"] 1
-            assert_equal [count_log_message 0 "Current errors code list"] 1
-            assert_equal "count=1" [errorstat ERRORSTATS_DISABLED]
-
-            # Since we currently have no metrics exposed for server.errors, we use lazyfree
-            # to verify that we only have 128 errors.
-            wait_for_condition 50 100 {
-                [s lazyfreed_objects] eq 128
-            } else {
-                fail "errorstats resetstat lazyfree error"
+            # Validate that custom LUA errors are tracked in `ERRORSTATS_OVERFLOW` when errors
+            # has 128 entries.
+            assert_equal "count=972" [errorstat ERRORSTATS_OVERFLOW]
+            # Validate that non LUA errors continue to be tracked even when we have >=128 entries.
+            assert_error {ERR syntax error} {r set a b c d e f g}
+            assert_equal "count=1" [errorstat ERR]
+            # Validate that custom errors that were already tracked continue to increment when past 128 entries.
+            assert_equal "count=1" [errorstat 1]
+            assert_error "1 my error message" {
+                r eval {return server.error_reply(string.format('1 my error message', ARGV[1]))} 0
             }
+            assert_equal "count=2" [errorstat 1]
+            # Test LUA error variants.
+            assert_error "My error message" {r eval {return server.error_reply('My error message')} 0}
+            assert_error "My error message" {r eval {return {err = 'My error message'}} 0}
+            assert_equal "count=974" [errorstat ERRORSTATS_OVERFLOW]
+            # Function calls that contain custom error messages should call be included in overflow counter
+            r FUNCTION LOAD replace [format "#!lua name=mylib\nserver.register_function('customerrorfn', function() return server.error_reply('My error message') end)"]
+            assert_error "My error message" {r fcall customerrorfn 0}
+            assert_equal "count=975" [errorstat ERRORSTATS_OVERFLOW]
+            # Function calls that contain non lua errors should continue to be tracked normally (in a separate counter).
+            r FUNCTION LOAD replace [format "#!lua name=mylib\nserver.register_function('invalidgetcmd', function() return server.call('get', 'x', 'x', 'x') end)"]
+            assert_error "ERR Wrong number of args*" {r fcall invalidgetcmd 0}
+            assert_equal "count=975" [errorstat ERRORSTATS_OVERFLOW]
+            assert_equal "count=2" [errorstat ERR]
         }
 
         test {stats: eventloop metrics} {
@@ -317,33 +330,38 @@ start_server {tags {"info" "external:skip"}} {
             if {$::verbose} { puts "eventloop metrics cmd_sum1: $cmd_sum1, cmd_sum2: $cmd_sum2" }
             assert_morethan $cmd_sum2 $cmd_sum1
             assert_lessthan $cmd_sum2 [expr $cmd_sum1+15000] ;# we expect about tens of ms here, but allow some tolerance
-        }
+        } {} {io-threads:skip} ; # skip with io-threads as the eventloop metrics are different in that case.
 
         test {stats: instantaneous metrics} {
             r config resetstat
-            set retries 0
-            for {set retries 1} {$retries < 4} {incr retries} {
-                after 1600 ;# hz is 10, wait for 16 cron tick so that sample array is fulfilled
-                set value [s instantaneous_eventloop_cycles_per_sec]
-                if {$value > 0} break
-            }
+            r config set hz 100
+            after 2000 ;# Wait for at least 160 cron tick so that sample array is filled
+            set value [s instantaneous_eventloop_cycles_per_sec]
 
-            assert_lessthan $retries 4
             if {$::verbose} { puts "instantaneous metrics instantaneous_eventloop_cycles_per_sec: $value" }
             assert_morethan $value 0
-            assert_lessthan $value [expr $retries*15] ;# default hz is 10
+            # Hz is configured to 100, so we expect a value around 200 since there will be 100 wakeups for
+            # both the server and the clients cron. In practice it will be lower because of imprecision in
+            # kernel wakeups.
+            assert_lessthan $value 200
             set value [s instantaneous_eventloop_duration_usec]
+            r config set hz 10
             if {$::verbose} { puts "instantaneous metrics instantaneous_eventloop_duration_usec: $value" }
             assert_morethan $value 0
-            assert_lessthan $value [expr $retries*22000] ;# default hz is 10, so duration < 1000 / 10, allow some tolerance
-        }
+            assert_lessthan $value 22000 ;# Sanity check to make sure the duration is within a couple of ms
+        } {} {io-threads:skip} ; # skip with io-threads as the eventloop metrics are different in that case.
+        
 
         test {stats: debug metrics} {
             # make sure debug info is hidden
             set info [r info]
             assert_equal [getInfoProperty $info eventloop_duration_aof_sum] {}
+            assert_equal [getInfoProperty $info eventloop_priority_duration_max] {}
+            assert_equal [getInfoProperty $info eventloop_priority_cmd_per_cycle_max] {}
             set info_all [r info all]
             assert_equal [getInfoProperty $info_all eventloop_duration_aof_sum] {}
+            assert_equal [getInfoProperty $info_all eventloop_priority_duration_max] {}
+            assert_equal [getInfoProperty $info_all eventloop_priority_cmd_per_cycle_max] {}
 
             set info1 [r info debug]
 
@@ -355,6 +373,10 @@ start_server {tags {"info" "external:skip"}} {
             assert {$cycle_max1 > 0}
             set duration_max1 [getInfoProperty $info1 eventloop_duration_max]
             assert {$duration_max1 > 0}
+            set priority_duration_max1 [getInfoProperty $info1 eventloop_priority_duration_max]
+            assert {$priority_duration_max1 >= 0}
+            set priority_cycle_max1 [getInfoProperty $info1 eventloop_priority_cmd_per_cycle_max]
+            assert {$priority_cycle_max1 >= 0}
 
             after 110 ;# hz is 10, wait for a cron tick.
             set info2 [r info debug]
@@ -370,6 +392,10 @@ start_server {tags {"info" "external:skip"}} {
         }
 
         test {stats: client input and output buffer limit disconnections} {
+            # Disable copy avoidance because it affects memory usage
+            set min_size [lindex [r config get min-string-size-avoid-copy-reply] 1]
+            r config set min-string-size-avoid-copy-reply 0
+
             r config resetstat
             set info [r info stats]
             assert_equal [getInfoProperty $info client_query_buffer_limit_disconnections] {0}
@@ -377,7 +403,13 @@ start_server {tags {"info" "external:skip"}} {
             # set qbuf limit to minimum to test stat
             set org_qbuf_limit [lindex [r config get client-query-buffer-limit] 1]
             r config set client-query-buffer-limit 1048576
-            catch {r set key [string repeat a 1048576]}
+            catch {r set key [string repeat a 2048576]} e
+            # We might get an error on the write path of the previous command, which won't be
+            # an I/O error based on how the client is designed. We will need to manually consume
+            # the secondary I/O error.
+            if {![string match "I/O error*" $e]} {
+                catch {r read}
+            }
             set info [r info stats]
             assert_equal [getInfoProperty $info client_query_buffer_limit_disconnections] {1}
             r config set client-query-buffer-limit $org_qbuf_limit
@@ -386,10 +418,14 @@ start_server {tags {"info" "external:skip"}} {
             r config set client-output-buffer-limit "normal 10 0 0"
             r set key [string repeat a 100000] ;# to trigger output buffer limit check this needs to be big
             catch {r get key}
+            r config set client-output-buffer-limit $org_outbuf_limit
+
+            # Restore copy avoidance configs
+            r config set min-string-size-avoid-copy-reply $min_size
+
             set info [r info stats]
             assert_equal [getInfoProperty $info client_output_buffer_limit_disconnections] {1}
-            r config set client-output-buffer-limit $org_outbuf_limit
-        } {OK} {logreqres:skip} ;# same as obuf-limits.tcl, skip logreqres
+        } {} {logreqres:skip} ;# same as obuf-limits.tcl, skip logreqres
 
         test {clients: pubsub clients} {
             set info [r info clients]
@@ -401,7 +437,7 @@ start_server {tags {"info" "external:skip"}} {
             assert_equal {1} [subscribe $rd2 {chan2}]
             set info [r info clients]
             assert_equal [getInfoProperty $info pubsub_clients] {2}
-            # unsubscribe non existing channel
+            # unsubscribe nonexistent channel
             assert_equal {1} [unsubscribe $rd2 {non-exist-chan}]
             set info [r info clients]
             assert_equal [getInfoProperty $info pubsub_clients] {2}
@@ -501,24 +537,289 @@ start_server {tags {"info" "external:skip"}} {
         set info_mem [r info memory]
         set mem_stats [r memory stats]
         assert_equal [getInfoProperty $info_mem mem_overhead_db_hashtable_rehashing] {0}
-        assert_range [dict get $mem_stats overhead.db.hashtable.lut] 1 64
+        # overhead.db.hashtable.lut = memory overhead of hashtable including hashtable struct and tables
+        set hashtable_overhead [dict get $mem_stats overhead.db.hashtable.lut]
+        if {$hashtable_overhead < 140} {
+            # 32-bit version (hashtable struct + 1 bucket of 64 bytes)
+            set bits 32
+        } else {
+            set bits 64
+        }
+        assert_range [dict get $mem_stats overhead.db.hashtable.lut] 1 256
         assert_equal [dict get $mem_stats overhead.db.hashtable.rehashing] {0}
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {0}
-        # set 4 more keys to trigger rehashing
+        # set 7 more keys to trigger rehashing
         # get the info within a transaction to make sure the rehashing is not completed
-        r multi 
+        r multi
         r set b c
         r set c d
         r set d e
         r set e f
+        r set f g
+        r set g h
+        r set h i
+        if {$bits == 32} {
+            # In 32-bit mode, we have 12 elements per bucket. Insert five more
+            # to trigger rehashing.
+            r set aa aa
+            r set bb bb
+            r set cc cc
+            r set dd dd
+            r set ee ee
+        }
         r info memory
         r memory stats
         set res [r exec]
-        set info_mem [lindex $res 4]
-        set mem_stats [lindex $res 5]
+        set info_mem [lindex $res end-1]
+        set mem_stats [lindex $res end]
         assert_range [getInfoProperty $info_mem mem_overhead_db_hashtable_rehashing] 1 64
-        assert_range [dict get $mem_stats overhead.db.hashtable.lut] 1 192
+        assert_range [dict get $mem_stats overhead.db.hashtable.lut] 1 300
         assert_range [dict get $mem_stats overhead.db.hashtable.rehashing] 1 64
         assert_equal [dict get $mem_stats db.dict.rehashing.count] {1}
+    }
+
+    test {memory: used_memory_dataset does not underflow when overhead exceeds used_memory} {
+        r flushall
+
+        # Multiple clients subscribing to the same large channel share one robj,
+        # while pubsubMemOverhead() attributes the channel size to each client.
+        # Once clientsCron updates stat_clients_type_memory, used_memory_overhead
+        # deterministically exceeds used_memory.
+        set chan [string repeat "c" 262144]
+        for {set i 0} {$i < 12} {incr i} {
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            $rd subscribe $chan
+            $rd read
+        }
+
+        r set k v
+        wait_for_condition 50 100 {
+            [s used_memory_overhead] > [s used_memory]
+        } else {
+            fail "used_memory_overhead never exceeded used_memory"
+        }
+        assert_equal [s used_memory_dataset] 0
+        set mem_stats [r memory stats]
+        assert_equal [dict get $mem_stats dataset.bytes] 0
+        assert_equal [dict get $mem_stats keys.bytes-per-key] 0
+    }
+}
+
+start_server {tags {"info" "external:skip"} overrides {save "" forkless-infrastructure-enabled yes}} {
+    test {INFO forkless save metrics show default values when no save is running} {
+        r config set save ""
+        r flushall
+        
+        # When no forkless save is running, time metrics should be -1
+        set dbg [r info debug]
+        assert_match "*forkless_current_item_ms:-1*" $dbg
+        assert_match "*forkless_estimated_seconds_remaining:-1*" [r info persistence]
+        
+        # Debug metrics should be 0
+        assert_match "*forkless_current_queue_length:0*" $dbg
+        assert_match "*forkless_queue_length_target:0*" $dbg
+        assert_match "*forkless_dbentries_queued:0*" $dbg
+        assert_match "*forkless_dbentries_processed:0*" $dbg
+    }
+
+    test {INFO forkless save metrics are present during active save} {
+        r config set save ""
+        r flushall
+        r debug populate 1000
+        
+        # Start slow forkless save
+        r config set rdb-key-save-delay 100000
+        r config set forkless-policy prefer-forkless
+        r bgsave
+        
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless save didn't start"
+        }
+        
+        set dbg [r info debug]
+        
+        # Verify time metrics are present in debug section
+        assert_match "*forkless_current_item_ms:*" $dbg
+        assert_match "*forkless_estimated_seconds_remaining:*" [r info persistence]
+        
+        # Verify queue metrics are present in debug section
+        assert_match "*forkless_current_queue_length:*" $dbg
+        assert_match "*forkless_queue_length_target:*" $dbg
+        assert_match "*forkless_dbentries_queued:*" $dbg
+        assert_match "*forkless_dbentries_processed:*" $dbg
+        
+        # Verify queue_length_target has a reasonable value
+        set target [getInfoProperty $dbg forkless_queue_length_target]
+        assert {$target > 0}
+        
+        r bgsave cancel
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+    }
+
+    test {INFO forkless save cumulative metrics increase during save} {
+        r config set save ""
+        r flushall
+        r debug populate 100
+        
+        # Start slow forkless save
+        r config set rdb-key-save-delay 50000
+        r config set forkless-policy prefer-forkless
+        r bgsave
+        
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless save didn't start"
+        }
+        
+        # Wait a bit for some processing
+        after 200
+        
+        set dbg [r info debug]
+        set queued1 [getInfoProperty $dbg forkless_dbentries_queued]
+        set processed1 [getInfoProperty $dbg forkless_dbentries_processed]
+        
+        # Wait more
+        after 200
+        
+        set dbg [r info debug]
+        set queued2 [getInfoProperty $dbg forkless_dbentries_queued]
+        set processed2 [getInfoProperty $dbg forkless_dbentries_processed]
+        
+        # Cumulative metrics should increase or stay same (never decrease)
+        assert {$queued2 >= $queued1}
+        assert {$processed2 >= $processed1}
+        
+        # At least one should have increased
+        assert {$queued2 > $queued1 || $processed2 > $processed1}
+        
+        r bgsave cancel
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+    }
+
+    test {INFO forkless save current_item_ms is counted} {
+        r config set save ""
+        r flushall
+        r debug populate 10
+        
+        # Start very slow forkless save - 2 seconds per key
+        r config set rdb-key-save-delay 2000000
+        r config set forkless-policy prefer-forkless
+        r bgsave
+        
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless save didn't start"
+        }
+        
+        # Wait until the item has been processing for at least 1 second
+        wait_for_condition 50 100 {
+            [getInfoProperty [r info debug] forkless_current_item_ms] > 1000
+        } else {
+            fail "forkless_current_item_ms never exceeded 1000"
+        }
+        
+        set item_time [getInfoProperty [r info debug] forkless_current_item_ms]
+        
+        # Should be processing an item for ~1 second (1000+ ms)
+        assert {$item_time > 1000}
+        
+        r bgsave cancel
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+    }
+
+    test {INFO forkless save estimated_seconds_remaining is reasonable} {
+        r config set save ""
+        r flushall
+        r debug populate 100
+        
+        # Set 1 second delay per key
+        r config set rdb-key-save-delay 1000000
+        waitForBgsave r
+        r config set forkless-policy prefer-forkless
+        r bgsave
+        
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless save didn't start"
+        }
+        
+        # Wait for ~1 key to be processed (1.2 seconds to be safe)
+        after 1200
+        
+        set dbg [r info debug]
+        set processed [getInfoProperty $dbg forkless_dbentries_processed]
+        set estimated [getInfoProperty [r info persistence] forkless_estimated_seconds_remaining]
+        
+        # Should have processed at least 1 key
+        assert {$processed >= 1}
+        
+        # With 100 keys and ~1 processed at 1sec/key, the estimate should be
+        # in the tens of seconds range. Use a wide band to avoid timing flakes.
+        assert {$estimated > 0 && $estimated < 300}
+        
+        r bgsave cancel
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
+    }
+
+    test {INFO forkless save metrics show default values after save completes} {
+        r config set save ""
+        r flushall
+        r debug populate 100
+        
+        # Start and complete a fast forkless save
+        r config set rdb-key-save-delay 0
+        r config set forkless-policy prefer-forkless
+        r bgsave
+        waitForBgsave r
+        
+        # After save completes, time metrics should be -1
+        set dbg [r info debug]
+        assert_match "*forkless_current_item_ms:-1*" $dbg
+        assert_match "*forkless_estimated_seconds_remaining:-1*" [r info persistence]
+        
+        # Debug metrics should be 0
+        assert_match "*forkless_current_queue_length:0*" $dbg
+        assert_match "*forkless_queue_length_target:0*" $dbg
+        assert_match "*forkless_dbentries_queued:0*" $dbg
+        assert_match "*forkless_dbentries_processed:0*" $dbg
+    }
+
+    test {INFO rdb_current_bgsave_time_sec increases during forkless save} {
+        r config set save ""
+        r flushall
+        r debug populate 100
+        
+        # Start slow forkless save
+        r config set rdb-key-save-delay 100000
+        r config set forkless-policy prefer-forkless
+        r bgsave
+        
+        wait_for_condition 50 100 {
+            [s rdb_bgsave_in_progress] == 1
+        } else {
+            fail "forkless save didn't start"
+        }
+        
+        set time1 [s rdb_current_bgsave_time_sec]
+
+        wait_for_condition 50 100 {
+            [s rdb_current_bgsave_time_sec] >= $time1 + 2
+        } else {
+            fail "rdb_current_bgsave_time_sec did not advance during forkless save"
+        }
+
+        r bgsave cancel
+        r config set rdb-key-save-delay 0
+        waitForBgsave r
     }
 }

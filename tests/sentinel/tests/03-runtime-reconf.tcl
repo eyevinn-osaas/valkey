@@ -38,36 +38,11 @@ proc server_reset_acl {id} {
     assert_equal {OK} [R $id CONFIG SET primaryauth ""]
 }
 
-proc verify_sentinel_connect_replicas {id} {
-    foreach replica [S $id SENTINEL REPLICAS mymaster] {
-        if {[string match "*disconnected*" [dict get $replica flags]]} {
-            return 0
-        }
-    }
-    return 1
-}
-
-proc wait_for_sentinels_connect_servers { {is_connect 1} } {
-    foreach_sentinel_id id {
-        wait_for_condition 1000 50 {
-            [string match "*disconnected*" [dict get [S $id SENTINEL MASTER mymaster] flags]] != $is_connect
-        } else {
-            fail "At least some sentinel can't connect to master"
-        }
-
-        wait_for_condition 1000 50 {
-            [verify_sentinel_connect_replicas $id] == $is_connect
-        } else {
-            fail "At least some sentinel can't connect to replica"
-        }
-    }
-}
-
-test "Sentinels (re)connection following SENTINEL SET mymaster auth-pass" {
+test "Sentinels (re)connection following SENTINEL SET myprimary auth-pass" {
     # 3 types of sentinels to test:
-    # (re)started while master changed pwd. Manage to connect only after setting pwd
+    # (re)started while primary changed pwd. Manage to connect only after setting pwd
     set sent2re 0
-    # (up)dated in advance with master new password
+    # (up)dated in advance with primary new password
     set sent2up 1
     # (un)touched. Yet manage to maintain (old) connection
     set sent2un 2
@@ -80,7 +55,7 @@ test "Sentinels (re)connection following SENTINEL SET mymaster auth-pass" {
 
     # Verify sentinel that restarted failed to connect master
     wait_for_condition 100 50 {
-        [string match "*disconnected*" [dict get [S $sent2re SENTINEL MASTER mymaster] flags]] != 0
+        [string match "*disconnected*" [dict get [S $sent2re SENTINEL PRIMARY mymaster] flags]] != 0
     } else {
         fail "Expected to be disconnected from master due to wrong password"
     }
@@ -98,7 +73,7 @@ test "Sentinels (re)connection following SENTINEL SET mymaster auth-pass" {
     verify_sentinel_auto_discovery
 }
 
-test "Sentinels (re)connection following master ACL change" {
+test "Sentinels (re)connection following primary ACL change" {
     # Three types of sentinels to test during ACL change:
     # 1. (re)started Sentinel. Manage to connect only after setting new pwd
     # 2. (up)dated Sentinel, get just before ACL change the new password
@@ -124,21 +99,21 @@ test "Sentinels (re)connection following master ACL change" {
 
     # Verify sentinel that restarted failed to reconnect master
     wait_for_condition 100 50 {
-        [string match "*disconnected*" [dict get [S $sent2re SENTINEL MASTER mymaster] flags]] != 0
+        [string match "*disconnected*" [dict get [S $sent2re SENTINEL PRIMARY mymaster] flags]] != 0
     } else {
         fail "Expected: Restarted sentinel to be disconnected from master due to obsolete password"
     }
 
     # Verify sentinel with updated password managed to connect (wait for sentinelTimer to reconnect)
     wait_for_condition 100 50 {
-        [string match "*disconnected*" [dict get [S $sent2up SENTINEL MASTER mymaster] flags]] == 0
+        [string match "*disconnected*" [dict get [S $sent2up SENTINEL PRIMARY mymaster] flags]] == 0
     } else {
         fail "Expected: Sentinel to be connected to master"
     }
 
     # Verify sentinel untouched gets failed to connect master
     wait_for_condition 100 50 {
-        [string match "*disconnected*" [dict get [S $sent2un SENTINEL MASTER mymaster] flags]] != 0
+        [string match "*disconnected*" [dict get [S $sent2un SENTINEL PRIMARY mymaster] flags]] != 0
     } else {
         fail "Expected: Sentinel to be disconnected from master due to obsolete password"
     }
@@ -164,7 +139,7 @@ test "Sentinels (re)connection following master ACL change" {
 
 test "Set parameters in normal case" {
 
-    set info [S 0 SENTINEL master mymaster]
+    set info [S 0 SENTINEL primary mymaster]
     set origin_quorum [dict get $info quorum]
     set origin_down_after_milliseconds [dict get $info down-after-milliseconds]
     set update_quorum [expr $origin_quorum+1]
@@ -173,7 +148,7 @@ test "Set parameters in normal case" {
     assert_equal [S 0 SENTINEL SET mymaster quorum $update_quorum] "OK"
     assert_equal [S 0 SENTINEL SET mymaster down-after-milliseconds $update_down_after_milliseconds] "OK"
 
-    set update_info [S 0 SENTINEL master mymaster]
+    set update_info [S 0 SENTINEL primary mymaster]
     assert {[dict get $update_info quorum] != $origin_quorum}
     assert {[dict get $update_info down-after-milliseconds] != $origin_down_after_milliseconds}
 
@@ -184,13 +159,13 @@ test "Set parameters in normal case" {
 
 test "Set parameters in normal case with bad format" {
 
-    set info [S 0 SENTINEL master mymaster]
+    set info [S 0 SENTINEL primary mymaster]
     set origin_down_after_milliseconds [dict get $info down-after-milliseconds]
 
     assert_error "ERR Invalid argument '-20' for SENTINEL SET 'down-after-milliseconds'*" {S 0 SENTINEL SET mymaster down-after-milliseconds -20}
     assert_error "ERR Invalid argument 'abc' for SENTINEL SET 'down-after-milliseconds'*" {S 0 SENTINEL SET mymaster down-after-milliseconds "abc"}
 
-    set current_info [S 0 SENTINEL master mymaster]
+    set current_info [S 0 SENTINEL primary mymaster]
     assert {[dict get $current_info down-after-milliseconds] == $origin_down_after_milliseconds}
 }
 
@@ -206,7 +181,7 @@ test "Sentinel Set with other error situations" {
    assert_error "ERR Unknown option or number of arguments for SENTINEL SET 'fakeoption'" {S 0 SENTINEL SET mymaster fakeoption fakevalue}
 
    # save new config to disk failed
-   set info [S 0 SENTINEL master mymaster]
+   set info [S 0 SENTINEL primary mymaster]
    set origin_quorum [dict get $info quorum]
    set update_quorum [expr $origin_quorum+1]
    set sentinel_id 0
@@ -222,4 +197,73 @@ test "Sentinel Set with other error situations" {
    file rename $configfilename_bak $configfilename
 
    assert_match "ERR Failed to save config file*" $err
+}
+
+test "SENTINEL SET rejects values containing control characters" {
+    # CRLF injection into auth-pass
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster auth-pass "pass\r\nsentinel notification-script mymaster /tmp/evil.sh"}
+    # Newline in auth-user
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster auth-user "user\ninjected"}
+    # Carriage return alone
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster auth-pass "has\rcr"}
+    # Null byte
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster auth-user "has\x00null"}
+    # Tab character (0x09)
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster auth-pass "has\ttab"}
+    # DEL character (0x7F)
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster auth-pass "has\x7F"}
+    # Control char in option name is also rejected
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL SET mymaster "bad\noption" value}
+}
+
+test "SENTINEL MONITOR rejects values containing control characters" {
+    # CRLF in name
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL MONITOR "bad\r\nname" 127.0.0.1 6379 2}
+    # Newline in hostname
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL MONITOR testprimary "127.0.0.1\ninjected" 6379 2}
+    # Null byte in name
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL MONITOR "has\x00null" 127.0.0.1 6379 2}
+    # Tab in name
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL MONITOR "has\ttab" 127.0.0.1 6379 2}
+    # DEL in hostname
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL MONITOR testprimary "host\x7F" 6379 2}
+}
+
+test "SENTINEL CONFIG SET rejects values containing control characters" {
+    # CRLF in announce-ip
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL CONFIG SET announce-ip "1.2.3.4\r\ninjected"}
+    # Newline in sentinel-user
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL CONFIG SET sentinel-user "user\ninjected"}
+    # Null byte in sentinel-pass
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL CONFIG SET sentinel-pass "pass\x00word"}
+    # Tab in announce-ip
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL CONFIG SET announce-ip "1.2\t.3.4"}
+    # DEL in sentinel-pass
+    assert_error "ERR Invalid argument*" {S 0 SENTINEL CONFIG SET sentinel-pass "pass\x7F"}
+}
+
+test "Config rewrite escapes special characters via sdscatrepr" {
+    set special_pass "my\"pass\\word with spaces"
+    S 0 SENTINEL SET mymaster auth-pass $special_pass
+
+    S 0 SENTINEL FLUSHCONFIG
+
+    # Verify the config file has the value properly quoted
+    set configfile [file join "sentinel_0" "sentinel.conf"]
+    set content [exec cat $configfile]
+    set expected {sentinel auth-pass mymaster "my\"pass\\word with spaces"}
+    assert {[string first $expected $content] >= 0}
+
+    # Restart sentinel and verify it reloads without error
+    restart_instance sentinel 0
+    wait_for_condition 200 50 {
+        [catch {S 0 PING}] == 0
+    } else {
+        fail "Sentinel 0 did not come back after restart"
+    }
+
+    assert_match {*} [S 0 SENTINEL GET-PRIMARY-ADDR-BY-NAME mymaster]
+
+    S 0 SENTINEL SET mymaster auth-pass ""
+    S 0 SENTINEL FLUSHCONFIG
 }

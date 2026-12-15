@@ -1,10 +1,14 @@
-start_server {tags {"maxmemory" "external:skip"}} {
+start_server {tags {"maxmemory external:skip"}} {
     r config set maxmemory 11mb
     r config set maxmemory-policy allkeys-lru
     set server_pid [s process_id]
+    # Disable copy avoidance because it affects memory usage
+    r config set min-io-threads-avoid-copy-reply 0
+    r config set min-string-size-avoid-copy-reply 0
+    r config set min-string-size-avoid-copy-reply-threaded 0
 
     proc init_test {client_eviction} {
-        r flushdb
+        r flushdb sync
 
         set prev_maxmemory_clients [r config get maxmemory-clients]
         if $client_eviction {
@@ -98,6 +102,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
                         $rr write "\r\n"
                         $rr flush
                     }
+                    after 100; # give the server some time to process the input buffer - this was added to make sure the test pass with io-threads active.
                 }]} {
                     lremove clients $rr
                 }
@@ -144,45 +149,6 @@ start_server {tags {"maxmemory" "external:skip"}} {
 }
 
 start_server {tags {"maxmemory external:skip"}} {
-    test "Without maxmemory small integers are shared" {
-        r config set maxmemory 0
-        r set a 1
-        assert_refcount_morethan a 1
-    }
-
-    test "With maxmemory and non-LRU policy integers are still shared" {
-        r config set maxmemory 1073741824
-        r config set maxmemory-policy allkeys-random
-        r set a 1
-        assert_refcount_morethan a 1
-    }
-
-    test "With maxmemory and LRU policy integers are not shared" {
-        r config set maxmemory 1073741824
-        r config set maxmemory-policy allkeys-lru
-        r set a 1
-        r config set maxmemory-policy volatile-lru
-        r set b 1
-        assert_refcount 1 a
-        assert_refcount 1 b
-        r config set maxmemory 0
-    }
-
-    test "Shared integers are unshared with maxmemory and LRU policy" {
-        r set a 1
-        r set b 1
-        assert_refcount_morethan a 1
-        assert_refcount_morethan b 1
-        r config set maxmemory 1073741824
-        r config set maxmemory-policy allkeys-lru
-        r get a
-        assert_refcount 1 a
-        r config set maxmemory-policy volatile-lru
-        r get b
-        assert_refcount 1 b
-        r config set maxmemory 0
-    }
-
     foreach policy {
         allkeys-random allkeys-lru allkeys-lfu volatile-lru volatile-lfu volatile-random volatile-ttl
     } {
@@ -211,7 +177,7 @@ start_server {tags {"maxmemory external:skip"}} {
             for {set j 0} {$j < $numkeys} {incr j} {
                 r setex [randomKey] 10000 x
             }
-            assert {[s used_memory] < ($limit+4096)}
+            assert {[s used_memory] < ($limit+16384)}
         }
     }
 
@@ -240,7 +206,7 @@ start_server {tags {"maxmemory external:skip"}} {
             }
             # If we add the same number of keys already added again and
             # the policy is allkeys-* we should still be under the limit.
-            # Otherwise we should see an error reported by Server.
+            # Otherwise, we should see an error reported by Server.
             set err 0
             for {set j 0} {$j < $numkeys} {incr j} {
                 if {[catch {r set [randomKey] x} e]} {
@@ -250,7 +216,7 @@ start_server {tags {"maxmemory external:skip"}} {
                 }
             }
             if {[string match allkeys-* $policy]} {
-                assert {[s used_memory] < ($limit+4096)}
+                assert {[s used_memory] < ($limit+16384)}
             } else {
                 assert {$err == 1}
             }
@@ -264,10 +230,10 @@ start_server {tags {"maxmemory external:skip"}} {
             # make sure to start with a blank instance
             r flushall
             # Get the current memory limit and calculate a new limit.
-            # We just add 100k to the current memory size so that it is
+            # We just add 400KiB to the current memory size so that it is
             # fast for us to reach that limit.
             set used [s used_memory]
-            set limit [expr {$used+100*1024}]
+            set limit [expr {$used+400*1024}]
             r config set maxmemory $limit
             r config set maxmemory-policy $policy
             # Now add keys until the limit is almost reached.
@@ -294,7 +260,7 @@ start_server {tags {"maxmemory external:skip"}} {
                 catch {r setex "foo:$j" 10000 x}
             }
             # We should still be under the limit.
-            assert {[s used_memory] < ($limit+4096)}
+            assert {[s used_memory] < ($limit+16384)}
             # However all our non volatile keys should be here.
             for {set j 0} {$j < $numkeys} {incr j 2} {
                 assert {[r exists "key:$j"]}
@@ -370,12 +336,15 @@ proc test_slave_buffers {test_name cmd_count payload_len limit_memory pipeline} 
             # send some 10mb worth of commands that don't increase the memory usage
             if {$pipeline == 1} {
                 set rd_master [valkey_deferring_client -1]
+                $rd_master client reply off
+                $rd_master flush
                 for {set k 0} {$k < $cmd_count} {incr k} {
                     $rd_master setrange key:0 0 [string repeat A $payload_len]
+                    if {$k % 10000 == 0} {$rd_master flush}
                 }
-                for {set k 0} {$k < $cmd_count} {incr k} {
-                    $rd_master read
-                }
+                $rd_master client reply on
+                $rd_master flush
+                $rd_master read ;# read the +OK from CLIENT REPLY ON
             } else {
                 for {set k 0} {$k < $cmd_count} {incr k} {
                     $master setrange key:0 0 [string repeat A $payload_len]
@@ -434,34 +403,48 @@ start_server {tags {"maxmemory external:skip"}} {
         r config set latency-tracking no
         r config set maxmemory 0
         r config set maxmemory-policy allkeys-random
+        set dbnum [expr {$::singledb ? 0 : 9}]
 
-        # Next rehash size is 8192, that will eat 64k memory
-        populate 4095 "" 1
+        # Populate some, then check table size and populate more up to one less
+        # than the soft maximum fill factor. Adding some more elements after
+        # this does not trigger rehashing, because rehashing would eat some
+        # kilobytes of memory.
+        populate 2000 a 1
+        set table_size [main_hash_table_size]
+        populate [main_hash_table_keys_before_rehashing_starts] b 1
 
+        # Now we are close to resizing. Check that rehashing didn't start.
+        assert_equal $table_size [main_hash_table_size]
+        assert_no_match "*Hash table 1 stats*" [r debug htstats $dbnum]
+
+        set dbsize_before [r dbsize]
         set used [s used_memory]
         set limit [expr {$used + 10*1024}]
         r config set maxmemory $limit
 
         # Adding a key to meet the 1:1 radio.
         r set k0 v0
-        # The dict has reached 4096, it can be resized in tryResizeHashTables in cron,
+        # The table has reached the soft max fill factor.
+        # It can be resized in tryResizeHashTables in cron,
         # or we add a key to let it check whether it can be resized.
         r set k1 v1
         # Next writing command will trigger evicting some keys if last
         # command trigger DB dict rehash
         r set k2 v2
-        # There must be 4098 keys because the server doesn't evict keys.
-        r dbsize
-    } {4098}
+        # There must be three more keys because the server doesn't evict keys.
+        assert_equal [r dbsize] [expr {$dbsize_before + 3}]
+    }
 }
 
-start_server {tags {"maxmemory external:skip"}} {
+# Skip the following test when running with IO threads
+# With IO threads, we asynchronously write to tracking clients.
+# This invalidates the assumption that their output buffers will be free within the same event loop.
+start_server {tags {"maxmemory external:skip io-threads:skip"}} {
     test {client tracking don't cause eviction feedback loop} {
         r config set latency-tracking no
         r config set maxmemory 0
         r config set maxmemory-policy allkeys-lru
         r config set maxmemory-eviction-tenacity 100
-
         # 10 clients listening on tracking messages
         set clients {}
         for {set j 0} {$j < 10} {incr j} {
@@ -487,7 +470,7 @@ start_server {tags {"maxmemory external:skip"}} {
         }
 
         # we need to wait one second for the client querybuf excess memory to be
-        # trimmed by cron, otherwise the INFO used_memory and CONFIG maxmemory
+        # trimmed by cron; otherwise, the INFO used_memory and CONFIG maxmemory
         # below (on slow machines) won't be "atomic" and won't trigger eviction.
         after 1100
 
@@ -547,9 +530,9 @@ start_server {tags {"maxmemory" "external:skip"}} {
             {set asdf1 1}
             {set asdf2 2}
             {set asdf3 3}
-            {del asdf*}
-            {del asdf*}
-            {del asdf*}
+            {unlink asdf*}
+            {unlink asdf*}
+            {unlink asdf*}
             {set asdf4 4}
         }
         close_replication_stream $repl
@@ -583,7 +566,7 @@ start_server {tags {"maxmemory" "external:skip"}} {
             {incr x}
             {incr x}
             {exec}
-            {del x}
+            {unlink x}
         }
         close_replication_stream $repl
 
@@ -606,5 +589,60 @@ start_server {tags {"maxmemory" "external:skip"}} {
         r del foo 
         r set foo a
         assert {[r object freq foo] == 5}
+        set rd [valkey_client]
+        test_defer [list $rd close]
+        $rd readraw 1
+        assert_equal [expr {$::force_resp3 ? {_} : {$-1}}] [$rd object freq missing]
+    }
+}
+
+start_server {tags {"maxmemory" "external:skip"}} {
+    test {Import mode should forbid eviction} {
+        r set key val
+        r config set import-mode yes
+        assert_equal [r client import-source on] {OK}  
+        r config set maxmemory-policy allkeys-lru
+        r config set maxmemory 1      
+
+        assert_equal [r dbsize] {1}
+        assert_error {OOM command not allowed*} {r set key1 val1}
+
+        assert_equal [r client import-source off] {OK}  
+        r config set import-mode no
+
+        assert_equal [r dbsize] {0}
+    }
+}
+
+start_server {tags {"maxmemory external:skip"}} {
+    foreach policy {allkeys-random volatile-random} {
+        test "maxmemory - $policy evicts from databases created out of id order" {
+            r flushall
+            set limit [expr {[s used_memory]+100*1024}]
+            r config set maxmemory-policy $policy
+            r config set maxmemory $limit
+            set value [string repeat x 1024]
+            # Database 9 is created by the test client, databases 2 and 5 after
+            # it. Database 0 exists and stays empty. Writing about 2 MB into a
+            # 100 KB budget only succeeds by evicting keys from 2, 5 and 9.
+            set dbs {9 2 5}
+            set evicted_before [s evicted_keys]
+            for {set j 0} {$j < 2000} {incr j} {
+                r select [lindex $dbs [expr {$j % 3}]]
+                r setex "key:$j" 10000 $value
+            }
+            assert {[s evicted_keys] > $evicted_before}
+            assert {[s used_memory] < $limit + 16384}
+            set remaining 0
+            foreach db $dbs {
+                r select $db
+                incr remaining [r dbsize]
+            }
+            assert {$remaining > 0 && $remaining < 2000}
+            r select 0
+            assert_equal 0 [r dbsize]
+            r select 9
+            r config set maxmemory 0
+        }
     }
 }

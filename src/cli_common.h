@@ -1,8 +1,17 @@
 #ifndef __CLICOMMON_H
 #define __CLICOMMON_H
 
-#include <hiredis.h>
-#include <sdscompat.h> /* Use hiredis' sds compat header that maps sds calls to their hi_ variants */
+#include <valkey/valkey.h>
+#include "sds.h"
+#include "tls.h"
+#include <stdint.h>
+
+#if VALKEY_TLS_SUPPORTS_GROUPS
+#define CLI_TLS_SUPPORTS_GROUPS 1
+#define cliSslCtxSetGroupsList(ctx, list) valkeyTlsCtxSetGroupsList((ctx), (list))
+#else
+#define CLI_TLS_SUPPORTS_GROUPS 0
+#endif
 
 typedef struct cliSSLconfig {
     /* Requested SNI, or NULL */
@@ -21,6 +30,8 @@ typedef struct cliSSLconfig {
     char *ciphers;
     /* Preferred ciphersuites list, or NULL (applies only to TLSv1.3) */
     char *ciphersuites;
+    /* Preferred TLS named groups list, or NULL */
+    char *groups;
 } cliSSLconfig;
 
 
@@ -33,9 +44,9 @@ typedef struct cliConnInfo {
     char *user;
 } cliConnInfo;
 
-int cliSecureConnection(redisContext *c, cliSSLconfig config, const char **err);
+int cliSecureConnection(valkeyContext *c, cliSSLconfig config, const char **err);
 
-ssize_t cliWriteConn(redisContext *c, const char *buf, size_t buf_len);
+ssize_t cliWriteConn(valkeyContext *c, const char *buf, size_t buf_len);
 
 int cliSecureInit(void);
 
@@ -45,15 +56,16 @@ sds *getSdsArrayFromArgv(int argc, char **argv, int quoted);
 
 sds unquoteCString(char *str);
 
-void parseRedisUri(const char *uri, const char *tool_name, cliConnInfo *connInfo, int *tls_flag);
+void parseUri(const char *uri, const char *tool_name, cliConnInfo *connInfo, int *tls_flag);
 
 void freeCliConnInfo(cliConnInfo connInfo);
 
-sds escapeJsonString(sds s, const char *p, size_t len);
-
 sds cliVersion(void);
 
-redisContext *redisConnectWrapper(const char *ip, int port, const struct timeval tv);
-redisContext *redisConnectUnixWrapper(const char *path, const struct timeval tv);
+valkeyContext *valkeyConnectWrapper(enum valkeyConnectionType ct, const char *ip_or_path, int port, const struct timeval tv, int nonblock, int multipath);
+
+/* 62-bit per-thread PRNG (splitmix64), lock-free. Each thread's stream is
+ * seeded on first use from the srandom()-seedable global generator. */
+uint64_t rand62(void);
 
 #endif /* __CLICOMMON_H */

@@ -1,3 +1,39 @@
+start_server {tags {"hll large-memory"}} {
+    test {CVE-2025-32023: Sparse HLL XZERO overflow triggers crash} {
+        # Build a valid HLL header for sparse encoding
+        set hll [binary format cccc 72 89 76 76] ; # "HYLL"
+        append hll [binary format cccc 1 0 0 0] ; # encoding=sparse, 3 reserved
+        append hll [binary format cccccccc 0 0 0 0 0 0 0 0] ; # cached cardinality
+
+        # We need alternating XZERO and ZERO opcodes to build up a large enough
+        # HyperLogLog value that will overflow the runlength.
+        # 0x7f 0xff is the XZERO opcode that sets the index to 16384.
+        # 0x3f is the ZERO opcode that sets the index to 256.
+        # We repeat this pattern at least 33554432 times to overflow the runlength,
+        # 50331648 is just 33554432 * 1.5, which is just a round number.
+        append hll [string repeat [binary format ccc 0x7f 0xff 0x3f] 50331648]
+
+        # We need an actual value at the end to trigger the out of bounds write
+        append hll [binary format c 0x80]
+
+        # Set the raw value into the key
+        r set hll_overflow $hll
+        r pfadd hll_merge_source hi
+
+        # Test pfadd and pfmerge, these used to crash but now error
+        assert_error {*INVALIDOBJ*} {r pfmerge fail_target hll_overflow hll_merge_source}
+        assert_error {*INVALIDOBJ*} {r pfadd hll_overflow foo}
+    }
+
+    test {PFADD with an element of 2^31 bytes} {
+        r config set proto-max-bulk-len 10000000000 ;#10gb
+        r config set client-query-buffer-limit 10000000000 ;#10gb
+        r write "*3\r\n\$5\r\nPFADD\r\n\$7\r\nhll_big\r\n"
+        assert_equal 1 [write_big_bulk 2147483648]
+        assert_equal PONG [r ping]
+    }
+}
+
 start_server {tags {"hll"}} {
     test {HyperLogLog self test passes} {
         catch {r pfselftest} e
@@ -89,6 +125,22 @@ start_server {tags {"hll"}} {
         }
     } {} {needs:pfdebug}
 
+    test {PFMERGE into a short sparse HLL does not abort when deltalen is zero} {
+        # hll_dst: header (16 bytes) + XZERO(65){0x40,0x40} + XZERO(16319){0x7f,0xbe}
+        # = 20 bytes, stored as SDS_TYPE_5.  With hll-sparse-max-bytes below the
+        # string length the sdsResize() guard is skipped.  Updating register 0 in
+        # the XZERO(65) produces VAL(count,1)+ZERO(64) -- same 2 bytes as the XZERO,
+        # so deltalen == 0.  The SDS_TYPE_5 branch of sdsIncrLen() rejected zero
+        # increment and aborted the server.
+        set hdr [binary format a4c4x8 HYLL {1 0 0 0}]
+        r set hll_dst{t} "$hdr\x40\x40\x7f\xbe"
+        # hll_src: VAL(1,1)={0x80} + XZERO(16383)={0x7f,0xfe}, total 19 bytes
+        r set hll_src{t} "$hdr\x80\x7f\xfe"
+        test_config_set r hll-sparse-max-bytes 0
+        r pfmerge hll_dst{t} hll_src{t}
+        assert_equal 1 [r pfcount hll_dst{t}]
+    }
+
     test {HyperLogLog sparse encoding stress test} {
         for {set x 0} {$x < 1000} {incr x} {
             r del hll1
@@ -118,6 +170,35 @@ start_server {tags {"hll"}} {
         catch {r pfcount hll} e
         set e
     } {*INVALIDOBJ*}
+
+    test {Corrupted sparse HyperLogLogs are detected: Truncated XZERO at tail} {
+        r del hll
+        r pfadd hll
+        # Invalidate the cached cardinality, then three ZEROs of 64, a ZERO
+        # of 63 and the first byte of an XZERO that the NUL terminator would
+        # complete to 16129 registers.
+        r setrange hll 15 "\x80\x3f\x3f\x3f\x3e\x7f"
+        assert_error {*INVALIDOBJ*} {r pfadd hll a}
+        assert_error {*INVALIDOBJ*} {r pfcount hll}
+        assert_error {*INVALIDOBJ*} {r pfmerge hll hll}
+        assert_error {*INVALIDOBJ*} {r pfdebug todense hll}
+        assert_error {*INVALIDOBJ*} {r pfdebug decode hll}
+    } {} {needs:pfdebug}
+
+    test {PFADD propagates elements applied before a corrupted sparse HLL error} {
+        # A sparse HLL whose single XZERO opcode covers only registers 0..8191.
+        # Element "d" lands inside that range, element "a" runs off the end.
+        r set hll "HYLL\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x5f\xff"
+        set repl [attach_to_replication_stream]
+        assert_error {*INVALIDOBJ*} {r pfadd hll d a}
+        r set marker 1
+        assert_replication_stream $repl {
+            {select *}
+            {pfadd hll d}
+            {set marker 1}
+        }
+        close_replication_stream $repl
+    } {} {needs:repl}
 
     test {Corrupted sparse HyperLogLogs are detected: Broken magic} {
         r del hll
@@ -221,6 +302,46 @@ start_server {tags {"hll"}} {
         assert_equal 1 [r exists destkey]
         assert_equal 3 [r pfcount destkey]
     }
+
+    test {PFMERGE results with simd} {
+        r del hllscalar{t} hllsimd{t} hll1{t} hll2{t} hll3{t}
+        for {set x 1} {$x < 2000} {incr x} {
+            r pfadd hll1{t} [expr rand()]
+        }
+        for {set x 1} {$x < 4000} {incr x} {
+            r pfadd hll2{t} [expr rand()]
+        }
+        for {set x 1} {$x < 8000} {incr x} {
+            r pfadd hll3{t} [expr rand()]
+        }
+        assert {[r pfcount hll1{t}] > 0}
+        assert {[r pfcount hll2{t}] > 0}
+        assert {[r pfcount hll3{t}] > 0}
+
+        r pfdebug simd off
+        set scalar [r pfcount hll1{t} hll2{t} hll3{t}]
+        r pfdebug simd on
+        set simd [r pfcount hll1{t} hll2{t} hll3{t}]
+        assert {$scalar > 0}
+        assert {$simd > 0}
+        assert_equal $scalar $simd
+
+        r pfdebug simd off
+        r pfmerge hllscalar{t} hll1{t} hll2{t} hll3{t}
+        r pfdebug simd on
+        r pfmerge hllsimd{t} hll1{t} hll2{t} hll3{t}
+
+        set scalar [r pfcount hllscalar{t}]
+        set simd [r pfcount hllsimd{t}]
+        assert {$scalar > 0}
+        assert {$simd > 0}
+        assert_equal $scalar $simd
+
+        set scalar [r get hllscalar{t}]
+        set simd [r get hllsimd{t}]
+        assert_equal $scalar $simd
+
+    } {} {needs:pfdebug}
 
     test {PFCOUNT multiple-keys merge returns cardinality of union #1} {
         r del hll1{t} hll2{t} hll3{t}

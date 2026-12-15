@@ -1,4 +1,4 @@
-# Test UPDATE messages sent by other nodes when the currently authorirative
+# Test UPDATE messages sent by other nodes when the currently authoritative
 # master is unavailable. The test is performed in the following steps:
 #
 # 1) Master goes down.
@@ -35,7 +35,7 @@ set current_epoch [CI 1 cluster_current_epoch]
 
 set paused_pid [srv 0 pid]
 test "Killing one master node" {
-    pause_process $paused_pid
+    pause_process_persistent $paused_pid
 }
 
 test "Wait for failover" {
@@ -48,7 +48,7 @@ test "Wait for failover" {
 
 test "Cluster should eventually be up again" {
     for {set j 0} {$j < [llength $::servers]} {incr j} {
-        if {[process_is_paused $paused_pid]} continue
+        if {[process_is_paused [srv -$j pid]]} continue
         wait_for_condition 1000 50 {
             [CI $j cluster_state] eq "ok"
         } else {
@@ -67,13 +67,12 @@ test "Instance #5 is now a master" {
 
 set paused_pid5 [srv -5 pid]
 test "Killing the new master #5" {
-    pause_process $paused_pid5
+    pause_process_persistent $paused_pid5
 }
 
 test "Cluster should be down now" {
     for {set j 0} {$j < [llength $::servers]} {incr j} {
-        if {[process_is_paused $paused_pid]} continue
-        if {[process_is_paused $paused_pid5]} continue
+        if {[process_is_paused [srv -$j pid]]} continue
         wait_for_condition 1000 50 {
             [CI $j cluster_state] eq "fail"
         } else {

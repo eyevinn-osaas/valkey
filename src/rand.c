@@ -1,7 +1,7 @@
 /* Pseudo random number generation functions derived from the drand48()
  * function obtained from pysam source code.
  *
- * This functions are used in order to replace the default math.random()
+ * These functions are used in order to replace the default math.random()
  * Lua implementation with something having exactly the same behavior
  * across different systems (by default Lua uses libc's rand() that is not
  * required to implement a specific PRNG generating the same sequence
@@ -13,7 +13,7 @@
  *
  * ----------------------------------------------------------------------------
  *
- * Copyright (c) 2010-2012, Salvatore Sanfilippo <antirez at gmail dot com>
+ * Copyright (c) 2010-2012, Redis Ltd.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -47,11 +47,11 @@
 #define MASK ((1 << (N - 1)) + (1 << (N - 1)) - 1)
 #define LOW(x) ((unsigned)(x) & MASK)
 #define HIGH(x) LOW((x) >> N)
-#define MUL(x, y, z)                                                                                                   \
-    {                                                                                                                  \
-        int32_t l = (long)(x) * (long)(y);                                                                             \
-        (z)[0] = LOW(l);                                                                                               \
-        (z)[1] = HIGH(l);                                                                                              \
+#define MUL(x, y, z)                       \
+    {                                      \
+        int32_t l = (long)(x) * (long)(y); \
+        (z)[0] = LOW(l);                   \
+        (z)[1] = HIGH(l);                  \
     }
 #define CARRY(x, y) ((int32_t)(x) + (long)(y) > MASK)
 #define ADDEQU(x, y, z) (z = CARRY(x, (y)), x = LOW(x + (y)))
@@ -65,11 +65,11 @@
 #define SET3(x, x0, x1, x2) ((x)[0] = (x0), (x)[1] = (x1), (x)[2] = (x2))
 #define SETLOW(x, y, n) SET3(x, LOW((y)[n]), LOW((y)[(n) + 1]), LOW((y)[(n) + 2]))
 #define SEED(x0, x1, x2) (SET3(x, x0, x1, x2), SET3(a, A0, A1, A2), c = C)
-#define REST(v)                                                                                                        \
-    for (i = 0; i < 3; i++) {                                                                                          \
-        xsubi[i] = x[i];                                                                                               \
-        x[i] = temp[i];                                                                                                \
-    }                                                                                                                  \
+#define REST(v)               \
+    for (i = 0; i < 3; i++) { \
+        xsubi[i] = x[i];      \
+        x[i] = temp[i];       \
+    }                         \
     return (v);
 #define HI_BIT (1L << (2 * N - 1))
 

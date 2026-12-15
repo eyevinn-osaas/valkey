@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2012, Salvatore Sanfilippo <antirez at gmail dot com>
+ * Copyright (c) 2009-2012, Redis Ltd.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -41,6 +41,11 @@ void bioCreateCloseJob(int fd, int need_fsync, int need_reclaim_cache);
 void bioCreateCloseAofJob(int fd, long long offset, int need_reclaim_cache);
 void bioCreateFsyncJob(int fd, long long offset, int need_reclaim_cache);
 void bioCreateLazyFreeJob(lazy_free_fn free_fn, int arg_count, ...);
+void bioCreateSaveRDBToDiskJob(connection *conn, int is_dual_channel, compressionAlgo target_algo);
+void bioCreateTlsReloadJob(void);
+void bioCreateAofFsyncNotifyJob(int fd, sds buf, long long reploff);
+void bioCreateClusterConfigSaveJob(sds content, bool do_fsync);
+int inBioThread(void);
 
 /* Background job opcodes */
 enum {
@@ -48,6 +53,9 @@ enum {
     BIO_AOF_FSYNC,      /* Deferred AOF fsync. */
     BIO_LAZY_FREE,      /* Deferred objects freeing. */
     BIO_CLOSE_AOF,      /* Deferred close for AOF files. */
+    BIO_RDB_SAVE,       /* Deferred save RDB to disk on replica */
+    BIO_TLS_RELOAD,     /* Deferred TLS reload. */
+    BIO_CLUSTER_SAVE,   /* Deferred cluster config file save and fsync. */
     BIO_NUM_OPS
 };
 

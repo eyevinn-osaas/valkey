@@ -5,7 +5,7 @@
  *
  * ---------------------------------------------------------------------------
  *
- * Copyright(C) 2011-2014 Salvatore Sanfilippo <antirez@gmail.com>
+ * Copyright(C) 2011-2014 Redis Ltd.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -95,7 +95,7 @@ void freeSparklineSequence(struct sequence *seq) {
  * ASCII rendering of sequence
  * ------------------------------------------------------------------------- */
 
-/* Render part of a sequence, so that render_sequence() call call this function
+/* Render part of a sequence, so that render_sequence() calls this function
  * with different parts in order to create the full output without overflowing
  * the current terminal columns. */
 sds sparklineRenderRange(sds output, struct sequence *seq, int rows, int offset, int len, int flags) {

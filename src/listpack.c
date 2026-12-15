@@ -4,8 +4,7 @@
  *
  *  https://github.com/antirez/listpack
  *
- * Copyright (c) 2017, Salvatore Sanfilippo <antirez at gmail dot com>
- * Copyright (c) 2020, Redis Labs, Inc
+ * Copyright (c) 2017,2020, Redis Ltd.
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -39,15 +38,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 
 #include "listpack.h"
 #include "listpack_malloc.h"
 #include "serverassert.h"
 #include "util.h"
+#include "config.h"
 
 #define LP_HDR_SIZE 6 /* 32 bit total len + 16 bit number of elements. */
 #define LP_HDR_NUMELE_UNKNOWN UINT16_MAX
-#define LP_MAX_INT_ENCODING_LEN 9
 #define LP_MAX_BACKLEN_SIZE 5
 #define LP_ENCODING_INT 0
 #define LP_ENCODING_STRING 1
@@ -94,29 +94,38 @@
 #define LP_ENCODING_32BIT_STR_MASK 0xFF
 #define LP_ENCODING_IS_32BIT_STR(byte) (((byte) & LP_ENCODING_32BIT_STR_MASK) == LP_ENCODING_32BIT_STR)
 
+
+/* Tagged (metadata) entry marker (11110101).
+ *
+ * The tag is followed by an inner (metadata) element. A tagged element doesn't
+ * count in the listpack's number of elements and is skipped when traversing the
+ * listpack.
+ *
+ * Tagged Element: [F5][metadata_element][backlen] */
+#define LP_ENCODING_TAGGED 0xF5
+#define LP_ENCODING_TAGGED_MASK 0xFF
+#define LP_ENCODING_IS_TAGGED(byte) (((byte) & LP_ENCODING_TAGGED_MASK) == LP_ENCODING_TAGGED)
+
 #define LP_EOF 0xFF
 
 #define LP_ENCODING_6BIT_STR_LEN(p) ((p)[0] & 0x3F)
 #define LP_ENCODING_12BIT_STR_LEN(p) ((((p)[0] & 0xF) << 8) | (p)[1])
-#define LP_ENCODING_32BIT_STR_LEN(p)                                                                                   \
+#define LP_ENCODING_32BIT_STR_LEN(p) \
     (((uint32_t)(p)[1] << 0) | ((uint32_t)(p)[2] << 8) | ((uint32_t)(p)[3] << 16) | ((uint32_t)(p)[4] << 24))
 
-#define lpGetTotalBytes(p)                                                                                             \
-    (((uint32_t)(p)[0] << 0) | ((uint32_t)(p)[1] << 8) | ((uint32_t)(p)[2] << 16) | ((uint32_t)(p)[3] << 24))
-
 #define lpGetNumElements(p) (((uint32_t)(p)[4] << 0) | ((uint32_t)(p)[5] << 8))
-#define lpSetTotalBytes(p, v)                                                                                          \
-    do {                                                                                                               \
-        (p)[0] = (v) & 0xff;                                                                                           \
-        (p)[1] = ((v) >> 8) & 0xff;                                                                                    \
-        (p)[2] = ((v) >> 16) & 0xff;                                                                                   \
-        (p)[3] = ((v) >> 24) & 0xff;                                                                                   \
+#define lpSetTotalBytes(p, v)        \
+    do {                             \
+        (p)[0] = (v) & 0xff;         \
+        (p)[1] = ((v) >> 8) & 0xff;  \
+        (p)[2] = ((v) >> 16) & 0xff; \
+        (p)[3] = ((v) >> 24) & 0xff; \
     } while (0)
 
-#define lpSetNumElements(p, v)                                                                                         \
-    do {                                                                                                               \
-        (p)[4] = (v) & 0xff;                                                                                           \
-        (p)[5] = ((v) >> 8) & 0xff;                                                                                    \
+#define lpSetNumElements(p, v)      \
+    do {                            \
+        (p)[4] = (v) & 0xff;        \
+        (p)[5] = ((v) >> 8) & 0xff; \
     } while (0)
 
 /* Validates that 'p' is not outside the listpack.
@@ -124,19 +133,17 @@
  * that this element is valid, so it can be freely used.
  * Generally functions such lpNext and lpDelete assume the input pointer is
  * already validated (since it's the return value of another function). */
-#define ASSERT_INTEGRITY(lp, p)                                                                                        \
-    do {                                                                                                               \
-        assert((p) >= (lp) + LP_HDR_SIZE && (p) < (lp) + lpGetTotalBytes((lp)));                                       \
+#define ASSERT_INTEGRITY(lp, p)                                                  \
+    do {                                                                         \
+        assert((p) >= (lp) + LP_HDR_SIZE && (p) < (lp) + lpGetTotalBytes((lp))); \
     } while (0)
 
 /* Similar to the above, but validates the entire element length rather than just
  * it's pointer. */
-#define ASSERT_INTEGRITY_LEN(lp, p, len)                                                                               \
-    do {                                                                                                               \
-        assert((p) >= (lp) + LP_HDR_SIZE && (p) + (len) < (lp) + lpGetTotalBytes((lp)));                               \
+#define ASSERT_INTEGRITY_LEN(lp, p, len)                                                 \
+    do {                                                                                 \
+        assert((p) >= (lp) + LP_HDR_SIZE && (p) + (len) < (lp) + lpGetTotalBytes((lp))); \
     } while (0)
-
-static inline void lpAssertValidEntry(unsigned char *lp, size_t lpbytes, unsigned char *p);
 
 /* Don't let listpacks grow over 1GB in any case, don't wanna risk overflow in
  * Total Bytes header field */
@@ -147,93 +154,8 @@ int lpSafeToAdd(unsigned char *lp, size_t add) {
     return 1;
 }
 
-/* Convert a string into a signed 64 bit integer.
- * The function returns 1 if the string could be parsed into a (non-overflowing)
- * signed 64 bit int, 0 otherwise. The 'value' will be set to the parsed value
- * when the function returns success.
- *
- * Note that this function demands that the string strictly represents
- * a int64 value: no spaces or other characters before or after the string
- * representing the number are accepted, nor zeroes at the start if not
- * for the string "0" representing the zero number.
- *
- * Because of its strictness, it is safe to use this function to check if
- * you can convert a string into a long long, and obtain back the string
- * from the number without any loss in the string representation. *
- *
- * -----------------------------------------------------------------------------
- *
- * Credits: this function was adapted from the Redis OSS source code, file
- * "utils.c", function string2ll(), and is copyright:
- *
- * Copyright(C) 2011, Pieter Noordhuis
- * Copyright(C) 2011, Salvatore Sanfilippo
- *
- * The function is released under the BSD 3-clause license.
- */
-int lpStringToInt64(const char *s, unsigned long slen, int64_t *value) {
-    const char *p = s;
-    unsigned long plen = 0;
-    int negative = 0;
-    uint64_t v;
-
-    /* Abort if length indicates this cannot possibly be an int */
-    if (slen == 0 || slen >= LONG_STR_SIZE) return 0;
-
-    /* Special case: first and only digit is 0. */
-    if (slen == 1 && p[0] == '0') {
-        if (value != NULL) *value = 0;
-        return 1;
-    }
-
-    if (p[0] == '-') {
-        negative = 1;
-        p++;
-        plen++;
-
-        /* Abort on only a negative sign. */
-        if (plen == slen) return 0;
-    }
-
-    /* First digit should be 1-9, otherwise the string should just be 0. */
-    if (p[0] >= '1' && p[0] <= '9') {
-        v = p[0] - '0';
-        p++;
-        plen++;
-    } else {
-        return 0;
-    }
-
-    while (plen < slen && p[0] >= '0' && p[0] <= '9') {
-        if (v > (UINT64_MAX / 10)) /* Overflow. */
-            return 0;
-        v *= 10;
-
-        if (v > (UINT64_MAX - (p[0] - '0'))) /* Overflow. */
-            return 0;
-        v += p[0] - '0';
-
-        p++;
-        plen++;
-    }
-
-    /* Return if not all bytes were used. */
-    if (plen < slen) return 0;
-
-    if (negative) {
-        if (v > ((uint64_t)(-(INT64_MIN + 1)) + 1)) /* Overflow. */
-            return 0;
-        if (value != NULL) *value = -v;
-    } else {
-        if (v > INT64_MAX) /* Overflow. */
-            return 0;
-        if (value != NULL) *value = v;
-    }
-    return 1;
-}
-
 /* Create a new, empty listpack.
- * On success the new listpack is returned, otherwise an error is returned.
+ * On success the new listpack is returned; otherwise, an error is returned.
  * Pre-allocate at least `capacity` bytes of memory,
  * over-allocated memory can be shrunk by `lpShrinkToFit`.
  * */
@@ -251,6 +173,21 @@ void lpFree(unsigned char *lp) {
     lp_free(lp);
 }
 
+/* Get value stored in the metadata */
+long long lpGetMetadataValue(unsigned char *p) {
+    unsigned char *inner = p + 1;
+    unsigned int slen;
+    long long value = 0;
+    lpGetValue(inner, &slen, &value);
+    return value;
+}
+
+/* Same as lpFree, but useful for when you are passing the listpack
+ * into a generic free function that expects (void *) */
+void lpFreeVoid(void *lp) {
+    lp_free((unsigned char *)lp);
+}
+
 /* Shrink the memory to fit. */
 unsigned char *lpShrinkToFit(unsigned char *lp) {
     size_t size = lpGetTotalBytes(lp);
@@ -262,7 +199,7 @@ unsigned char *lpShrinkToFit(unsigned char *lp) {
 }
 
 /* Stores the integer encoded representation of 'v' in the 'intenc' buffer. */
-static inline void lpEncodeIntegerGetType(int64_t v, unsigned char *intenc, uint64_t *enclen) {
+void lpEncodeIntegerGetType(int64_t v, unsigned char *intenc, uint64_t *enclen) {
     if (v >= 0 && v <= 127) {
         /* Single byte 0-127 integer. */
         intenc[0] = v;
@@ -315,7 +252,7 @@ static inline void lpEncodeIntegerGetType(int64_t v, unsigned char *intenc, uint
 
 /* Given an element 'ele' of size 'size', determine if the element can be
  * represented inside the listpack encoded as integer, and returns
- * LP_ENCODING_INT if so. Otherwise returns LP_ENCODING_STR if no integer
+ * LP_ENCODING_INT if so. Otherwise, returns LP_ENCODING_STR if no integer
  * encoding is possible.
  *
  * If the LP_ENCODING_INT is returned, the function stores the integer encoded
@@ -326,7 +263,7 @@ static inline void lpEncodeIntegerGetType(int64_t v, unsigned char *intenc, uint
  * in order to be represented. */
 static inline int lpEncodeGetType(unsigned char *ele, uint32_t size, unsigned char *intenc, uint64_t *enclen) {
     int64_t v;
-    if (lpStringToInt64((const char *)ele, size, &v)) {
+    if (string2ll((const char *)ele, size, (long long *)&v)) {
         lpEncodeIntegerGetType(v, intenc, enclen);
         return LP_ENCODING_INT;
     } else {
@@ -344,7 +281,13 @@ static inline int lpEncodeGetType(unsigned char *ele, uint32_t size, unsigned ch
  * of the previous element of size 'l', in the target buffer 'buf'.
  * The function returns the number of bytes used to encode it, from
  * 1 to 5. If 'buf' is NULL the function just returns the number of bytes
- * needed in order to encode the backlen. */
+ * needed in order to encode the backlen.
+ *
+ * l equal to 16383, 2097151 or 268435455 is encoded in one byte more than it
+ * strictly needs, its leading group of seven bits being zero. That is wasteful
+ * but deliberate: it is the only form every version and every external reader
+ * of the format accepts, so it is what we keep writing. Readers must handle
+ * both widths, see lpBacklenBytes(). */
 static inline unsigned long lpEncodeBacklen(unsigned char *buf, uint64_t l) {
     if (l <= 127) {
         if (buf) buf[0] = l;
@@ -382,18 +325,49 @@ static inline unsigned long lpEncodeBacklen(unsigned char *buf, uint64_t l) {
     }
 }
 
-/* Decode the backlen and returns it. If the encoding looks invalid (more than
- * 5 bytes are used), UINT64_MAX is returned to report the problem. */
-static inline uint64_t lpDecodeBacklen(unsigned char *p) {
+/* Return the number of bytes occupied by the backlen field of an entry whose
+ * encoded length, header plus data and backlen excluded, is 'l'. 'backlen'
+ * must point at the first byte of that field, the byte right after the entry
+ * data.
+ *
+ * The listpack spec describes the backlen bytes ambiguously as
+ *
+ *     From 0 to 127: 1 byte
+ *     From 128 to 16383: 2 bytes
+ *     From 16383 to 2097151: 3 bytes
+ *     From 2097151 to 268435455: 4 bytes
+ *     From 268435455 to 34359738367: 5 bytes
+ *
+ * This is ambiguous for 16383, 2097151 and 268435455 so if 'l' is one of these,
+ * we detect in which of the two ways it's encoded. The first byte tells them
+ * apart, since it is zero only in the wider form. (We can't simply read the
+ * backlen from start to end, because it can only be read backwards.) */
+static inline unsigned long lpBacklenBytes(uint64_t l, const unsigned char *backlen) {
+    unsigned long bytes = lpEncodeBacklen(NULL, l);
+    if (unlikely(l == 16383 || l == 2097151 || l == 268435455) && backlen[0] != 0) bytes--;
+    return bytes;
+}
+
+/* Decode the backlen and returns it, storing the width of the field in bytes
+ * in 'width'. 'p' must point at the last byte of the field, decoding runs
+ * backwards from there. If the encoding looks invalid (more than 5 bytes are
+ * used), UINT64_MAX is returned to report the problem. */
+static inline uint64_t lpDecodeBacklen(unsigned char *p, unsigned long *width) {
     uint64_t val = 0;
     uint64_t shift = 0;
+    unsigned long used = 1;
     do {
         val |= (uint64_t)(p[0] & 127) << shift;
         if (!(p[0] & 128)) break;
         shift += 7;
         p--;
-        if (shift > 28) return UINT64_MAX;
+        used++;
+        if (shift > 28) {
+            *width = used;
+            return UINT64_MAX;
+        }
     } while (1);
+    *width = used;
     return val;
 }
 
@@ -436,6 +410,12 @@ static inline uint32_t lpCurrentEncodedSizeUnsafe(unsigned char *p) {
     if (LP_ENCODING_IS_64BIT_INT(p[0])) return 9;
     if (LP_ENCODING_IS_12BIT_STR(p[0])) return 2 + LP_ENCODING_12BIT_STR_LEN(p);
     if (LP_ENCODING_IS_32BIT_STR(p[0])) return 5 + LP_ENCODING_32BIT_STR_LEN(p);
+    if (LP_ENCODING_IS_TAGGED(p[0])) {
+        unsigned char *inner = p + 1;
+        uint32_t inner_size = lpCurrentEncodedSizeUnsafe(inner);
+        return inner_size + 1; /* tagged byte + inner element */
+    }
+
     if (p[0] == LP_EOF) return 1;
     return 0;
 }
@@ -454,6 +434,7 @@ static inline uint32_t lpCurrentEncodedSizeBytes(unsigned char *p) {
     if (LP_ENCODING_IS_64BIT_INT(p[0])) return 1;
     if (LP_ENCODING_IS_12BIT_STR(p[0])) return 2;
     if (LP_ENCODING_IS_32BIT_STR(p[0])) return 5;
+    if (LP_ENCODING_IS_TAGGED(p[0])) return 1;
     if (p[0] == LP_EOF) return 1;
     return 0;
 }
@@ -464,7 +445,7 @@ static inline uint32_t lpCurrentEncodedSizeBytes(unsigned char *p) {
  * it does not return NULL when the EOF element is encountered. */
 unsigned char *lpSkip(unsigned char *p) {
     unsigned long entrylen = lpCurrentEncodedSizeUnsafe(p);
-    entrylen += lpEncodeBacklen(NULL, entrylen);
+    entrylen += lpBacklenBytes(entrylen, p + entrylen);
     p += entrylen;
     return p;
 }
@@ -474,9 +455,20 @@ unsigned char *lpSkip(unsigned char *p) {
  * already pointed to the last element of the listpack. */
 unsigned char *lpNext(unsigned char *lp, unsigned char *p) {
     assert(p);
-    p = lpSkip(p);
-    if (p[0] == LP_EOF) return NULL;
-    lpAssertValidEntry(lp, lpBytes(lp), p);
+    do {
+        p = lpSkip(p);
+        if (unlikely(p[0] == LP_EOF)) {
+            size_t bytes = lpBytes(lp);
+            /* EOF must only appear at the end of a listpack. */
+            assert(p + 1 == lp + bytes);
+            return NULL;
+        }
+        /* Metadata (tagged) entries are logically part of the real element
+         * that precedes them and are invisible to logical iteration: they can
+         * only be reached through lpGetMetadata(). For listpacks without
+         * metadata this is a well-predicted not-taken branch on a byte that
+         * was just read for the EOF check. */
+    } while (unlikely(LP_ENCODING_IS_TAGGED(p[0])));
     return p;
 }
 
@@ -485,22 +477,34 @@ unsigned char *lpNext(unsigned char *lp, unsigned char *p) {
  * already pointed to the first element of the listpack. */
 unsigned char *lpPrev(unsigned char *lp, unsigned char *p) {
     assert(p);
-    if (p - lp == LP_HDR_SIZE) return NULL;
-    p--; /* Seek the first backlen byte of the last element. */
-    uint64_t prevlen = lpDecodeBacklen(p);
-    prevlen += lpEncodeBacklen(NULL, prevlen);
-    p -= prevlen - 1; /* Seek the first byte of the previous entry. */
-    lpAssertValidEntry(lp, lpBytes(lp), p);
-    return p;
+    while (p - lp != LP_HDR_SIZE) {
+        p--; /* Seek the first backlen byte of the last element. */
+        unsigned long backlen_width;
+        uint64_t prevlen = lpDecodeBacklen(p, &backlen_width);
+        prevlen += backlen_width;
+        p -= prevlen - 1; /* Seek the first byte of the previous entry. */
+        /* Skip metadata entries, see lpNext(). */
+        if (likely(!LP_ENCODING_IS_TAGGED(p[0]))) return p;
+    }
+    return NULL;
 }
 
 /* Return a pointer to the first element of the listpack, or NULL if the
  * listpack has no elements. */
 unsigned char *lpFirst(unsigned char *lp) {
     unsigned char *p = lp + LP_HDR_SIZE; /* Skip the header. */
-    if (p[0] == LP_EOF) return NULL;
-    lpAssertValidEntry(lp, lpBytes(lp), p);
-    return p;
+    while (1) {
+        if (unlikely(p[0] == LP_EOF)) {
+            size_t bytes = lpBytes(lp);
+            /* EOF must only appear at the end of a listpack. */
+            assert(p + 1 == lp + bytes);
+            return NULL;
+        }
+        /* Skip metadata entries, see lpNext(). A metadata entry should never
+         * lead a listpack, this is just defensive. */
+        if (likely(!LP_ENCODING_IS_TAGGED(p[0]))) return p;
+        p = lpSkip(p);
+    }
 }
 
 /* Return a pointer to the last element of the listpack, or NULL if the
@@ -511,7 +515,7 @@ unsigned char *lpLast(unsigned char *lp) {
 }
 
 /* Return the number of elements inside the listpack. This function attempts
- * to use the cached value when within range, otherwise a full scan is
+ * to use the cached value when within range; otherwise, a full scan is
  * needed. As a side effect of calling this function, the listpack header
  * could be modified, because if the count is found to be already within
  * the 'numele' header field range, the new value is set. */
@@ -534,13 +538,43 @@ unsigned long lpLength(unsigned char *lp) {
     return count;
 }
 
+/* Returns 1 if the element at 'p' is a metadata tagged element */
+int lpIsMetadata(unsigned char *p) {
+    if (p[0] == LP_EOF) return 0;
+    return LP_ENCODING_IS_TAGGED(p[0]);
+}
+
+/* If the real element pointed by 'p' is trailed by a metadata (tagged) entry,
+ * return a pointer to it, otherwise NULL. Metadata entries are logically
+ * coupled to the real element that precedes them and are skipped by the
+ * logical iterators (lpFirst/lpLast/lpNext/lpPrev/lpSeek); this accessor is
+ * the only way to reach them. */
+unsigned char *lpGetMetadata(unsigned char *lp, unsigned char *p) {
+    assert(p);
+    p = lpSkip(p);
+    if (unlikely(p[0] == LP_EOF)) {
+        /* EOF must only appear at the end of a listpack. */
+        assert(p + 1 == lp + lpBytes(lp));
+        return NULL;
+    }
+    return LP_ENCODING_IS_TAGGED(p[0]) ? p : NULL;
+}
+
+/* Pointer to the first physical entry (after the header). May point at a
+ * real element, a leading metadata entry, or the EOF terminator on an empty
+ * listpack. Unlike lpFirst() it does not skip metadata; use only with
+ * EOF/metadata-aware accessors. */
+unsigned char *lpStart(unsigned char *lp) {
+    return lp + LP_HDR_SIZE;
+}
+
 /* Return the listpack element pointed by 'p'.
  *
  * The function changes behavior depending on the passed 'intbuf' value.
  * Specifically, if 'intbuf' is NULL:
  *
  * If the element is internally encoded as an integer, the function returns
- * NULL and populates the integer value by reference in 'count'. Otherwise if
+ * NULL and populates the integer value by reference in 'count'. Otherwise, if
  * the element is encoded as a string a pointer to the string (pointing inside
  * the listpack itself) is returned, and 'count' is set to the length of the
  * string.
@@ -564,7 +598,7 @@ unsigned long lpLength(unsigned char *lp) {
  * If the function is called against a badly encoded ziplist, so that there
  * is no valid way to parse it, the function returns like if there was an
  * integer encoded with value 12345678900000000 + <unrecognized byte>, this may
- * be an hint to understand that something is wrong. To crash in this case is
+ * be a hint to understand that something is wrong. To crash in this case is
  * not sensible because of the different requirements of the application using
  * this lib.
  *
@@ -583,7 +617,7 @@ lpGetWithSize(unsigned char *p, int64_t *count, unsigned char *intbuf, uint64_t 
         if (entry_size) *entry_size = LP_ENCODING_7BIT_UINT_ENTRY_SIZE;
     } else if (LP_ENCODING_IS_6BIT_STR(p[0])) {
         *count = LP_ENCODING_6BIT_STR_LEN(p);
-        if (entry_size) *entry_size = 1 + *count + lpEncodeBacklen(NULL, *count + 1);
+        if (entry_size) *entry_size = 1 + *count + lpBacklenBytes(*count + 1, p + *count + 1);
         return p + 1;
     } else if (LP_ENCODING_IS_13BIT_INT(p[0])) {
         uval = ((p[0] & 0x1f) << 8) | p[1];
@@ -613,11 +647,11 @@ lpGetWithSize(unsigned char *p, int64_t *count, unsigned char *intbuf, uint64_t 
         if (entry_size) *entry_size = LP_ENCODING_64BIT_INT_ENTRY_SIZE;
     } else if (LP_ENCODING_IS_12BIT_STR(p[0])) {
         *count = LP_ENCODING_12BIT_STR_LEN(p);
-        if (entry_size) *entry_size = 2 + *count + lpEncodeBacklen(NULL, *count + 2);
+        if (entry_size) *entry_size = 2 + *count + lpBacklenBytes(*count + 2, p + *count + 2);
         return p + 2;
     } else if (LP_ENCODING_IS_32BIT_STR(p[0])) {
         *count = LP_ENCODING_32BIT_STR_LEN(p);
-        if (entry_size) *entry_size = 5 + *count + lpEncodeBacklen(NULL, *count + 5);
+        if (entry_size) *entry_size = 5 + *count + lpBacklenBytes(*count + 5, p + *count + 5);
         return p + 5;
     } else {
         uval = 12345678900000000ULL + p[0];
@@ -655,7 +689,7 @@ unsigned char *lpGet(unsigned char *p, int64_t *count, unsigned char *intbuf) {
 
 /* This is just a wrapper to lpGet() that is able to get entry value directly.
  * When the function returns NULL, it populates the integer value by reference in 'lval'.
- * Otherwise if the element is encoded as a string a pointer to the string (pointing
+ * Otherwise, if the element is encoded as a string a pointer to the string (pointing
  * inside the listpack itself) is returned, and 'slen' is set to the length of the
  * string. */
 unsigned char *lpGetValue(unsigned char *p, unsigned int *slen, long long *lval) {
@@ -683,6 +717,18 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
 
     assert(p);
     while (p) {
+        /* Check if we are reading a metadata entry if so skip it */
+        if (lpIsMetadata(p)) {
+            p = lpSkip(p);
+            if (unlikely(p[0] == LP_EOF)) {
+                /* EOF must only appear at the end of a listpack. */
+                assert(p + 1 == lp + lp_bytes);
+                break;
+            }
+            assert(p >= lp + LP_HDR_SIZE && p < lp + lp_bytes);
+            continue;
+        }
+
         if (skipcnt == 0) {
             value = lpGetWithSize(p, &ll, NULL, &entry_size);
             if (value) {
@@ -699,7 +745,7 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
                     /* If the entry can be encoded as integer we set it to
                      * 1, else set it to UCHAR_MAX, so that we don't retry
                      * again the next time. */
-                    if (slen >= 32 || slen == 0 || !lpStringToInt64((const char *)s, slen, &vll)) {
+                    if (slen >= 32 || slen == 0 || !string2ll((const char *)s, slen, (long long *)&vll)) {
                         vencoding = UCHAR_MAX;
                     } else {
                         vencoding = 1;
@@ -721,18 +767,16 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
             /* Skip entry */
             skipcnt--;
 
-            /* Move to next entry, avoid use `lpNext` due to `lpAssertValidEntry` in
-             * `lpNext` will call `lpBytes`, will cause performance degradation */
+            /* Move to next entry. */
             p = lpSkip(p);
         }
 
-        /* The next call to lpGetWithSize could read at most 8 bytes past `p`
-         * We use the slower validation call only when necessary. */
-        if (p + 8 >= lp + lp_bytes)
-            lpAssertValidEntry(lp, lp_bytes, p);
-        else
-            assert(p >= lp + LP_HDR_SIZE && p < lp + lp_bytes);
-        if (p[0] == LP_EOF) break;
+        assert(p >= lp + LP_HDR_SIZE && p < lp + lp_bytes);
+        if (unlikely(p[0] == LP_EOF)) {
+            /* EOF must only appear at the end of a listpack. */
+            assert(p + 1 == lp + lp_bytes);
+            break;
+        }
     }
 
     return NULL;
@@ -755,7 +799,7 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
  * or replace with a string, which is stored in the 'elestr' buffer.
  *
  * Returns NULL on out of memory or when the listpack total length would exceed
- * the max allowed size of 2^32-1, otherwise the new pointer to the listpack
+ * the max allowed size of 2^32-1; otherwise, the new pointer to the listpack
  * holding the new element is returned (and the old pointer passed is no longer
  * considered valid)
  *
@@ -766,13 +810,22 @@ unsigned char *lpFind(unsigned char *lp, unsigned char *p, unsigned char *s, uin
  * For deletion operations (both 'elestr' and 'eleint' set to NULL) 'newp' is
  * set to the next element, on the right of the deleted one, or to NULL if the
  * deleted element was the last one. */
-unsigned char *lpInsert(unsigned char *lp,
-                        unsigned char *elestr,
-                        unsigned char *eleint,
-                        uint32_t size,
-                        unsigned char *p,
-                        int where,
-                        unsigned char **newp) {
+/* What kind of entry an insertion produces. LP_ENTRY_METADATA entries carry
+ * the LP_ENCODING_TAGGED marker, are skipped by the logical iterators and are
+ * not counted in the header numele field. */
+typedef enum {
+    LP_ENTRY_DATA = 0,
+    LP_ENTRY_METADATA
+} lpEntryType;
+
+static unsigned char *lpInsertImpl(unsigned char *lp,
+                                   unsigned char *elestr,
+                                   unsigned char *eleint,
+                                   uint32_t size,
+                                   unsigned char *p,
+                                   int where,
+                                   unsigned char **newp,
+                                   lpEntryType type) {
     unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
     unsigned char backlen[LP_MAX_BACKLEN_SIZE];
 
@@ -783,6 +836,11 @@ unsigned char *lpInsert(unsigned char *lp,
      * zero-length element. So whatever we get passed as 'where', set
      * it to LP_REPLACE. */
     if (del_ele) where = LP_REPLACE;
+
+    /* Metadata (tagged) entries are not counted in the header numele field,
+     * which only tracks real elements. Determine before any memory movement
+     * whether this operation adds/removes a metadata entry. */
+    int ele_is_meta = del_ele ? LP_ENCODING_IS_TAGGED(p[0]) : (type == LP_ENTRY_METADATA);
 
     /* If we need to insert after the current element, we just jump to the
      * next element (that could be the EOF one) and handle the case of
@@ -799,11 +857,14 @@ unsigned char *lpInsert(unsigned char *lp,
     unsigned long poff = p - lp;
 
     int enctype;
-    if (elestr) {
+    if (type == LP_ENTRY_METADATA) {
+        enctype = LP_ENCODING_TAGGED;
+        enclen = size + 1; /* size is the encoded value +1 for the prefixed tag */
+    } else if (elestr) {
         /* Calling lpEncodeGetType() results into the encoded version of the
          * element to be stored into 'intenc' in case it is representable as
          * an integer: in that case, the function returns LP_ENCODING_INT.
-         * Otherwise if LP_ENCODING_STR is returned, we'll have to call
+         * Otherwise, if LP_ENCODING_STR is returned, we'll have to call
          * lpEncodeString() to actually write the encoded string on place later.
          *
          * Whatever the returned encoding is, 'enclen' is populated with the
@@ -826,7 +887,7 @@ unsigned char *lpInsert(unsigned char *lp,
     uint32_t replaced_len = 0;
     if (where == LP_REPLACE) {
         replaced_len = lpCurrentEncodedSizeUnsafe(p);
-        replaced_len += lpEncodeBacklen(NULL, replaced_len);
+        replaced_len += lpBacklenBytes(replaced_len, p + replaced_len);
         ASSERT_INTEGRITY_LEN(lp, p, replaced_len);
     }
 
@@ -847,7 +908,7 @@ unsigned char *lpInsert(unsigned char *lp,
         dst = lp + poff;
     }
 
-    /* Setup the listpack relocating the elements to make the exact room
+    /* Set up the listpack relocating the elements to make the exact room
      * we need to store the new one. */
     if (where == LP_BEFORE) {
         memmove(dst + enclen + backlen_size, dst, old_listpack_bytes - poff);
@@ -871,6 +932,13 @@ unsigned char *lpInsert(unsigned char *lp,
     if (!del_ele) {
         if (enctype == LP_ENCODING_INT) {
             memcpy(dst, eleint, enclen);
+        } else if (enctype == LP_ENCODING_TAGGED) {
+            dst[0] = LP_ENCODING_TAGGED;
+            if (eleint) {
+                memcpy(dst + 1, eleint, size);
+            } else if (elestr) {
+                memcpy(dst + 1, elestr, size);
+            }
         } else if (elestr) {
             lpEncodeString(dst, elestr, size);
         } else {
@@ -881,8 +949,8 @@ unsigned char *lpInsert(unsigned char *lp,
         dst += backlen_size;
     }
 
-    /* Update header. */
-    if (where != LP_REPLACE || del_ele) {
+    /* Update header. Metadata entries are invisible to numele. */
+    if ((where != LP_REPLACE || del_ele) && !ele_is_meta) {
         uint32_t num_elements = lpGetNumElements(lp);
         if (num_elements != LP_HDR_NUMELE_UNKNOWN) {
             if (!del_ele)
@@ -913,6 +981,28 @@ unsigned char *lpInsert(unsigned char *lp,
 #endif
 
     return lp;
+}
+
+/* Public lpInsert(), inserting a regular (data) element. See lpInsertImpl()
+ * for the full contract. */
+unsigned char *lpInsert(unsigned char *lp,
+                        unsigned char *elestr,
+                        unsigned char *eleint,
+                        uint32_t size,
+                        unsigned char *p,
+                        int where,
+                        unsigned char **newp) {
+    return lpInsertImpl(lp, elestr, eleint, size, p, where, newp, LP_ENTRY_DATA);
+}
+
+/* Insert a metadata (tagged) entry holding the integer payload 'eleint' of
+ * length 'size' (as produced by lpEncodeIntegerGetType()). Metadata payloads
+ * are integer-only: the accessor lpGetMetadataValue() has no way to return a
+ * string. */
+unsigned char *
+lpInsertMetadata(unsigned char *lp, unsigned char *eleint, uint32_t size, unsigned char *p, int where, unsigned char **newp) {
+    assert(eleint != NULL);
+    return lpInsertImpl(lp, NULL, eleint, size, p, where, newp, LP_ENTRY_METADATA);
 }
 
 /* This is just a wrapper for lpInsert() to directly use a string. */
@@ -984,6 +1074,14 @@ unsigned char *lpDelete(unsigned char *lp, unsigned char *p, unsigned char **new
     return lpInsert(lp, NULL, NULL, 0, p, LP_REPLACE, newp);
 }
 
+/* This is just a wrapper around lpDelete to remove tagged metadata element
+ * from listpack. 'metadata_ptr' MUST be non-null and should point at a
+ * tagged entry */
+unsigned char *lpRemoveMetadata(unsigned char *lp, unsigned char *metadata_ptr) {
+    assert(lpIsMetadata(metadata_ptr));
+    return lpDelete(lp, metadata_ptr, NULL);
+}
+
 /* Delete a range of entries from the listpack start with the element pointed by 'p'. */
 unsigned char *lpDeleteRangeWithEntry(unsigned char *lp, unsigned char **p, unsigned long num) {
     size_t bytes = lpBytes(lp);
@@ -995,13 +1093,21 @@ unsigned char *lpDeleteRangeWithEntry(unsigned char *lp, unsigned char **p, unsi
     if (num == 0) return lp; /* Nothing to delete, return ASAP. */
 
     /* Find the next entry to the last entry that needs to be deleted.
+     * 'num' counts real elements; metadata (tagged) entries trailing a real
+     * element are logically coupled to it and are deleted along with it
+     * (they are not counted in 'deleted', which tracks numele adjustments).
      * lpLength may be unreliable due to corrupt data, so we cannot
      * treat 'num' as the number of elements to be deleted. */
     while (num--) {
         deleted++;
         tail = lpSkip(tail);
-        if (tail[0] == LP_EOF) break;
-        lpAssertValidEntry(lp, bytes, tail);
+        /* Consume metadata entries trailing the deleted element. */
+        while (tail[0] != LP_EOF && LP_ENCODING_IS_TAGGED(tail[0])) tail = lpSkip(tail);
+        if (unlikely(tail[0] == LP_EOF)) {
+            /* EOF must only appear at the end of a listpack. */
+            assert(tail + 1 == lp + bytes);
+            break;
+        }
     }
 
     /* Store the offset of the element 'first', so that we can obtain its
@@ -1052,7 +1158,7 @@ unsigned char *lpDeleteRange(unsigned char *lp, long index, unsigned long num) {
 
 /* Delete the elements 'ps' passed as an array of 'count' element pointers and
  * return the resulting listpack. The elements must be given in the same order
- * as they apper in the listpack. */
+ * as they appear in the listpack. */
 unsigned char *lpBatchDelete(unsigned char *lp, unsigned char **ps, unsigned long count) {
     if (count == 0) return lp;
     unsigned char *dst = ps[0];
@@ -1278,7 +1384,9 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     /* Before accessing p, make sure it's valid. */
     if (OUT_OF_RANGE(p)) return 0;
 
-    if (*p == LP_EOF) {
+    if (unlikely(*p == LP_EOF)) {
+        /* EOF must only appear at the end of a listpack. */
+        if (p + 1 != lp + lpbytes) return 0;
         *pp = NULL;
         return 1;
     }
@@ -1290,9 +1398,26 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     /* make sure the encoded entry length doesn't reach outside the edge of the listpack */
     if (OUT_OF_RANGE(p + lenbytes)) return 0;
 
+    /* For tagged (metadata) entries the size header lives in the inner
+     * element: lenbytes above only covers the tag byte, so before
+     * lpCurrentEncodedSizeUnsafe() recurses into the inner header we must
+     * validate that header's bytes are in range as well. Nested tags are
+     * invalid. */
+    if (LP_ENCODING_IS_TAGGED(p[0])) {
+        unsigned char *inner = p + 1;
+        if (LP_ENCODING_IS_TAGGED(inner[0])) return 0;
+        uint32_t inner_lenbytes = lpCurrentEncodedSizeBytes(inner);
+        if (!inner_lenbytes) return 0;
+        if (OUT_OF_RANGE(inner + inner_lenbytes)) return 0;
+    }
+
     /* get the entry length and encoded backlen. */
     unsigned long entrylen = lpCurrentEncodedSizeUnsafe(p);
-    unsigned long encodedBacklen = lpEncodeBacklen(NULL, entrylen);
+
+    /* the first backlen byte tells the two backlen widths apart, so make sure
+     * it is in range before lpBacklenBytes() reads it. */
+    if (OUT_OF_RANGE(p + entrylen)) return 0;
+    unsigned long encodedBacklen = lpBacklenBytes(entrylen, p + entrylen);
     entrylen += encodedBacklen;
 
     /* make sure the entry doesn't reach outside the edge of the listpack */
@@ -1301,24 +1426,21 @@ int lpValidateNext(unsigned char *lp, unsigned char **pp, size_t lpbytes) {
     /* move to the next entry */
     p += entrylen;
 
-    /* make sure the encoded length at the end patches the one at the beginning. */
-    uint64_t prevlen = lpDecodeBacklen(p - 1);
+    /* make sure the encoded length at the end patches the one at the beginning,
+     * and that the field is as wide as the forward scan assumed. */
+    unsigned long backlen_width;
+    uint64_t prevlen = lpDecodeBacklen(p - 1, &backlen_width);
     if (prevlen + encodedBacklen != entrylen) return 0;
+    if (backlen_width != encodedBacklen) return 0;
 
     *pp = p;
     return 1;
 #undef OUT_OF_RANGE
 }
 
-/* Validate that the entry doesn't reach outside the listpack allocation. */
-static inline void lpAssertValidEntry(unsigned char *lp, size_t lpbytes, unsigned char *p) {
-    assert(lpValidateNext(lp, &p, lpbytes));
-}
-
 /* Validate the integrity of the data structure.
- * when `deep` is 0, only the integrity of the header is validated.
- * when `deep` is 1, we scan all the entries one by one. */
-int lpValidateIntegrity(unsigned char *lp, size_t size, int deep, listpackValidateEntryCB entry_cb, void *cb_userdata) {
+ * Validates the header and scans all entries one by one. */
+int lpValidateIntegrity(unsigned char *lp, size_t size, listpackValidateEntryCB entry_cb, void *cb_userdata, int allow_metadata) {
     /* Check that we can actually read the header. (and EOF) */
     if (size < LP_HDR_SIZE + 1) return 0;
 
@@ -1329,10 +1451,9 @@ int lpValidateIntegrity(unsigned char *lp, size_t size, int deep, listpackValida
     /* The last byte must be the terminator. */
     if (lp[size - 1] != LP_EOF) return 0;
 
-    if (!deep) return 1;
-
     /* Validate the individual entries. */
     uint32_t count = 0;
+    int seen_real = 0;
     uint32_t numele = lpGetNumElements(lp);
     unsigned char *p = lp + LP_HDR_SIZE;
     while (p && p[0] != LP_EOF) {
@@ -1342,10 +1463,20 @@ int lpValidateIntegrity(unsigned char *lp, size_t size, int deep, listpackValida
          * to avoid callback crash due to corrupt listpack. */
         if (!lpValidateNext(lp, &p, bytes)) return 0;
 
+        /* Metadata (tagged) entries are only legal where the caller allows
+         * them (hash listpacks) and are not counted in numele. They must
+         * trail a real element, with one exception: a single tagged entry may
+         * lead the listpack as the owning type's aggregate header. */
+        if (lpIsMetadata(prev)) {
+            if (!allow_metadata) return 0;
+            if (!seen_real && !(prev == lpStart(lp))) return 0;
+        } else {
+            count++;
+            seen_real = 1;
+        }
+
         /* Optionally let the caller validate the entry too. */
         if (entry_cb && !entry_cb(prev, numele, cb_userdata)) return 0;
-
-        count++;
     }
 
     /* Make sure 'p' really does point to the end of the listpack. */
@@ -1368,11 +1499,11 @@ unsigned int lpCompare(unsigned char *p, unsigned char *s, uint32_t slen) {
     if (value) {
         return (slen == sz) && memcmp(value, s, slen) == 0;
     } else {
-        /* We use lpStringToInt64() to get an integer representation of the
+        /* We use string2ll() to get an integer representation of the
          * string 's' and compare it to 'sval', it's much faster than convert
          * integer to string and comparing. */
         int64_t sval;
-        if (lpStringToInt64((const char *)s, slen, &sval)) return sz == sval;
+        if (string2ll((const char *)s, slen, (long long *)&sval)) return sz == sval;
     }
 
     return 0;
@@ -1600,7 +1731,7 @@ void lpRepr(unsigned char *lp) {
     while (p) {
         uint32_t encoded_size_bytes = lpCurrentEncodedSizeBytes(p);
         uint32_t encoded_size = lpCurrentEncodedSizeUnsafe(p);
-        unsigned long back_len = lpEncodeBacklen(NULL, encoded_size);
+        unsigned long back_len = lpBacklenBytes(encoded_size, p + encoded_size);
         printf("{\n"
                "\taddr: 0x%08lx,\n"
                "\tindex: %2d,\n"
@@ -1631,980 +1762,3 @@ void lpRepr(unsigned char *lp) {
     }
     printf("{end}\n\n");
 }
-
-#ifdef SERVER_TEST
-
-#include <sys/time.h>
-#include "adlist.h"
-#include "sds.h"
-#include "testhelp.h"
-
-#define UNUSED(x) (void)(x)
-#define TEST(name) printf("test — %s\n", name);
-
-char *mixlist[] = {"hello", "foo", "quux", "1024"};
-char *intlist[] = {"4294967296", "-100", "100", "128000", "non integer", "much much longer non integer"};
-
-static unsigned char *createList(void) {
-    unsigned char *lp = lpNew(0);
-    lp = lpAppend(lp, (unsigned char *)mixlist[1], strlen(mixlist[1]));
-    lp = lpAppend(lp, (unsigned char *)mixlist[2], strlen(mixlist[2]));
-    lp = lpPrepend(lp, (unsigned char *)mixlist[0], strlen(mixlist[0]));
-    lp = lpAppend(lp, (unsigned char *)mixlist[3], strlen(mixlist[3]));
-    return lp;
-}
-
-static unsigned char *createIntList(void) {
-    unsigned char *lp = lpNew(0);
-    lp = lpAppend(lp, (unsigned char *)intlist[2], strlen(intlist[2]));
-    lp = lpAppend(lp, (unsigned char *)intlist[3], strlen(intlist[3]));
-    lp = lpPrepend(lp, (unsigned char *)intlist[1], strlen(intlist[1]));
-    lp = lpPrepend(lp, (unsigned char *)intlist[0], strlen(intlist[0]));
-    lp = lpAppend(lp, (unsigned char *)intlist[4], strlen(intlist[4]));
-    lp = lpAppend(lp, (unsigned char *)intlist[5], strlen(intlist[5]));
-    return lp;
-}
-
-static long long usec(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (((long long)tv.tv_sec) * 1000000) + tv.tv_usec;
-}
-
-static void stress(int pos, int num, int maxsize, int dnum) {
-    int i, j, k;
-    unsigned char *lp;
-    char posstr[2][5] = {"HEAD", "TAIL"};
-    long long start;
-    for (i = 0; i < maxsize; i += dnum) {
-        lp = lpNew(0);
-        for (j = 0; j < i; j++) {
-            lp = lpAppend(lp, (unsigned char *)"quux", 4);
-        }
-
-        /* Do num times a push+pop from pos */
-        start = usec();
-        for (k = 0; k < num; k++) {
-            if (pos == 0) {
-                lp = lpPrepend(lp, (unsigned char *)"quux", 4);
-            } else {
-                lp = lpAppend(lp, (unsigned char *)"quux", 4);
-            }
-            lp = lpDelete(lp, lpFirst(lp), NULL);
-        }
-        printf("List size: %8d, bytes: %8zu, %dx push+pop (%s): %6lld usec\n", i, lpBytes(lp), num, posstr[pos],
-               usec() - start);
-        lpFree(lp);
-    }
-}
-
-static unsigned char *pop(unsigned char *lp, int where) {
-    unsigned char *p, *vstr;
-    int64_t vlen;
-
-    p = lpSeek(lp, where == 0 ? 0 : -1);
-    vstr = lpGet(p, &vlen, NULL);
-    if (where == 0)
-        printf("Pop head: ");
-    else
-        printf("Pop tail: ");
-
-    if (vstr) {
-        if (vlen && fwrite(vstr, vlen, 1, stdout) == 0) perror("fwrite");
-    } else {
-        printf("%lld", (long long)vlen);
-    }
-
-    printf("\n");
-    return lpDelete(lp, p, &p);
-}
-
-static int randstring(char *target, unsigned int min, unsigned int max) {
-    int p = 0;
-    int len = min + rand() % (max - min + 1);
-    int minval, maxval;
-    switch (rand() % 3) {
-    case 0:
-        minval = 0;
-        maxval = 255;
-        break;
-    case 1:
-        minval = 48;
-        maxval = 122;
-        break;
-    case 2:
-        minval = 48;
-        maxval = 52;
-        break;
-    default: assert(NULL);
-    }
-
-    while (p < len) target[p++] = minval + rand() % (maxval - minval + 1);
-    return len;
-}
-
-static void verifyEntry(unsigned char *p, unsigned char *s, size_t slen) {
-    assert(lpCompare(p, s, slen));
-}
-
-static int lpValidation(unsigned char *p, unsigned int head_count, void *userdata) {
-    UNUSED(p);
-    UNUSED(head_count);
-
-    int ret;
-    long *count = userdata;
-    ret = lpCompare(p, (unsigned char *)mixlist[*count], strlen(mixlist[*count]));
-    (*count)++;
-    return ret;
-}
-
-int listpackTest(int argc, char *argv[], int flags) {
-    UNUSED(argc);
-    UNUSED(argv);
-
-    int i;
-    unsigned char *lp, *p, *vstr;
-    int64_t vlen;
-    unsigned char intbuf[LP_INTBUF_SIZE];
-    int accurate = (flags & TEST_ACCURATE);
-
-    TEST("Create int list") {
-        lp = createIntList();
-        assert(lpLength(lp) == 6);
-        lpFree(lp);
-    }
-
-    TEST("Create list") {
-        lp = createList();
-        assert(lpLength(lp) == 4);
-        lpFree(lp);
-    }
-
-    TEST("Test lpPrepend") {
-        lp = lpNew(0);
-        lp = lpPrepend(lp, (unsigned char *)"abc", 3);
-        lp = lpPrepend(lp, (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp, 0), (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp, 1), (unsigned char *)"abc", 3);
-        lpFree(lp);
-    }
-
-    TEST("Test lpPrependInteger") {
-        lp = lpNew(0);
-        lp = lpPrependInteger(lp, 127);
-        lp = lpPrependInteger(lp, 4095);
-        lp = lpPrependInteger(lp, 32767);
-        lp = lpPrependInteger(lp, 8388607);
-        lp = lpPrependInteger(lp, 2147483647);
-        lp = lpPrependInteger(lp, 9223372036854775807);
-        verifyEntry(lpSeek(lp, 0), (unsigned char *)"9223372036854775807", 19);
-        verifyEntry(lpSeek(lp, -1), (unsigned char *)"127", 3);
-        lpFree(lp);
-    }
-
-    TEST("Get element at index") {
-        lp = createList();
-        verifyEntry(lpSeek(lp, 0), (unsigned char *)"hello", 5);
-        verifyEntry(lpSeek(lp, 3), (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp, -1), (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp, -4), (unsigned char *)"hello", 5);
-        assert(lpSeek(lp, 4) == NULL);
-        assert(lpSeek(lp, -5) == NULL);
-        lpFree(lp);
-    }
-
-    TEST("Pop list") {
-        lp = createList();
-        lp = pop(lp, 1);
-        lp = pop(lp, 0);
-        lp = pop(lp, 1);
-        lp = pop(lp, 1);
-        lpFree(lp);
-    }
-
-    TEST("Get element at index") {
-        lp = createList();
-        verifyEntry(lpSeek(lp, 0), (unsigned char *)"hello", 5);
-        verifyEntry(lpSeek(lp, 3), (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp, -1), (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp, -4), (unsigned char *)"hello", 5);
-        assert(lpSeek(lp, 4) == NULL);
-        assert(lpSeek(lp, -5) == NULL);
-        lpFree(lp);
-    }
-
-    TEST("Iterate list from 0 to end") {
-        lp = createList();
-        p = lpFirst(lp);
-        i = 0;
-        while (p) {
-            verifyEntry(p, (unsigned char *)mixlist[i], strlen(mixlist[i]));
-            p = lpNext(lp, p);
-            i++;
-        }
-        lpFree(lp);
-    }
-
-    TEST("Iterate list from 1 to end") {
-        lp = createList();
-        i = 1;
-        p = lpSeek(lp, i);
-        while (p) {
-            verifyEntry(p, (unsigned char *)mixlist[i], strlen(mixlist[i]));
-            p = lpNext(lp, p);
-            i++;
-        }
-        lpFree(lp);
-    }
-
-    TEST("Iterate list from 2 to end") {
-        lp = createList();
-        i = 2;
-        p = lpSeek(lp, i);
-        while (p) {
-            verifyEntry(p, (unsigned char *)mixlist[i], strlen(mixlist[i]));
-            p = lpNext(lp, p);
-            i++;
-        }
-        lpFree(lp);
-    }
-
-    TEST("Iterate from back to front") {
-        lp = createList();
-        p = lpLast(lp);
-        i = 3;
-        while (p) {
-            verifyEntry(p, (unsigned char *)mixlist[i], strlen(mixlist[i]));
-            p = lpPrev(lp, p);
-            i--;
-        }
-        lpFree(lp);
-    }
-
-    TEST("Iterate from back to front, deleting all items") {
-        lp = createList();
-        p = lpLast(lp);
-        i = 3;
-        while ((p = lpLast(lp))) {
-            verifyEntry(p, (unsigned char *)mixlist[i], strlen(mixlist[i]));
-            lp = lpDelete(lp, p, &p);
-            assert(p == NULL);
-            i--;
-        }
-        lpFree(lp);
-    }
-
-    TEST("Delete whole listpack when num == -1");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, 0, -1);
-        assert(lpLength(lp) == 0);
-        assert(lp[LP_HDR_SIZE] == LP_EOF);
-        assert(lpBytes(lp) == (LP_HDR_SIZE + 1));
-        zfree(lp);
-
-        lp = createList();
-        unsigned char *ptr = lpFirst(lp);
-        lp = lpDeleteRangeWithEntry(lp, &ptr, -1);
-        assert(lpLength(lp) == 0);
-        assert(lp[LP_HDR_SIZE] == LP_EOF);
-        assert(lpBytes(lp) == (LP_HDR_SIZE + 1));
-        zfree(lp);
-    }
-
-    TEST("Delete whole listpack with negative index");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, -4, 4);
-        assert(lpLength(lp) == 0);
-        assert(lp[LP_HDR_SIZE] == LP_EOF);
-        assert(lpBytes(lp) == (LP_HDR_SIZE + 1));
-        zfree(lp);
-
-        lp = createList();
-        unsigned char *ptr = lpSeek(lp, -4);
-        lp = lpDeleteRangeWithEntry(lp, &ptr, 4);
-        assert(lpLength(lp) == 0);
-        assert(lp[LP_HDR_SIZE] == LP_EOF);
-        assert(lpBytes(lp) == (LP_HDR_SIZE + 1));
-        zfree(lp);
-    }
-
-    TEST("Delete inclusive range 0,0");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, 0, 1);
-        assert(lpLength(lp) == 3);
-        assert(lpSkip(lpLast(lp))[0] == LP_EOF); /* check set LP_EOF correctly */
-        zfree(lp);
-
-        lp = createList();
-        unsigned char *ptr = lpFirst(lp);
-        lp = lpDeleteRangeWithEntry(lp, &ptr, 1);
-        assert(lpLength(lp) == 3);
-        assert(lpSkip(lpLast(lp))[0] == LP_EOF); /* check set LP_EOF correctly */
-        zfree(lp);
-    }
-
-    TEST("Delete inclusive range 0,1");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, 0, 2);
-        assert(lpLength(lp) == 2);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[2], strlen(mixlist[2]));
-        zfree(lp);
-
-        lp = createList();
-        unsigned char *ptr = lpFirst(lp);
-        lp = lpDeleteRangeWithEntry(lp, &ptr, 2);
-        assert(lpLength(lp) == 2);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[2], strlen(mixlist[2]));
-        zfree(lp);
-    }
-
-    TEST("Delete inclusive range 1,2");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, 1, 2);
-        assert(lpLength(lp) == 2);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[0], strlen(mixlist[0]));
-        zfree(lp);
-
-        lp = createList();
-        unsigned char *ptr = lpSeek(lp, 1);
-        lp = lpDeleteRangeWithEntry(lp, &ptr, 2);
-        assert(lpLength(lp) == 2);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[0], strlen(mixlist[0]));
-        zfree(lp);
-    }
-
-    TEST("Delete with start index out of range");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, 5, 1);
-        assert(lpLength(lp) == 4);
-        zfree(lp);
-    }
-
-    TEST("Delete with num overflow");
-    {
-        lp = createList();
-        lp = lpDeleteRange(lp, 1, 5);
-        assert(lpLength(lp) == 1);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[0], strlen(mixlist[0]));
-        zfree(lp);
-
-        lp = createList();
-        unsigned char *ptr = lpSeek(lp, 1);
-        lp = lpDeleteRangeWithEntry(lp, &ptr, 5);
-        assert(lpLength(lp) == 1);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[0], strlen(mixlist[0]));
-        zfree(lp);
-    }
-
-    TEST("Batch delete") {
-        unsigned char *lp = createList(); /* char *mixlist[] = {"hello", "foo", "quux", "1024"} */
-        assert(lpLength(lp) == 4);        /* Pre-condition */
-        unsigned char *p0 = lpFirst(lp), *p1 = lpNext(lp, p0), *p2 = lpNext(lp, p1), *p3 = lpNext(lp, p2);
-        unsigned char *ps[] = {p0, p1, p3};
-        lp = lpBatchDelete(lp, ps, 3);
-        assert(lpLength(lp) == 1);
-        verifyEntry(lpFirst(lp), (unsigned char *)mixlist[2], strlen(mixlist[2]));
-        assert(lpValidateIntegrity(lp, lpBytes(lp), 1, NULL, NULL) == 1);
-        lpFree(lp);
-    }
-
-    TEST("Delete foo while iterating") {
-        lp = createList();
-        p = lpFirst(lp);
-        while (p) {
-            if (lpCompare(p, (unsigned char *)"foo", 3)) {
-                lp = lpDelete(lp, p, &p);
-            } else {
-                p = lpNext(lp, p);
-            }
-        }
-        lpFree(lp);
-    }
-
-    TEST("Replace with same size") {
-        lp = createList(); /* "hello", "foo", "quux", "1024" */
-        unsigned char *orig_lp = lp;
-        p = lpSeek(lp, 0);
-        lp = lpReplace(lp, &p, (unsigned char *)"zoink", 5);
-        p = lpSeek(lp, 3);
-        lp = lpReplace(lp, &p, (unsigned char *)"y", 1);
-        p = lpSeek(lp, 1);
-        lp = lpReplace(lp, &p, (unsigned char *)"65536", 5);
-        p = lpSeek(lp, 0);
-        assert(!memcmp((char *)p,
-                       "\x85zoink\x06"
-                       "\xf2\x00\x00\x01\x04" /* 65536 as int24 */
-                       "\x84quux\05"
-                       "\x81y\x02"
-                       "\xff",
-                       22));
-        assert(lp == orig_lp); /* no reallocations have happened */
-        lpFree(lp);
-    }
-
-    TEST("Replace with different size") {
-        lp = createList(); /* "hello", "foo", "quux", "1024" */
-        p = lpSeek(lp, 1);
-        lp = lpReplace(lp, &p, (unsigned char *)"squirrel", 8);
-        p = lpSeek(lp, 0);
-        assert(!strncmp((char *)p,
-                        "\x85hello\x06"
-                        "\x88squirrel\x09"
-                        "\x84quux\x05"
-                        "\xc4\x00\x02"
-                        "\xff",
-                        27));
-        lpFree(lp);
-    }
-
-    TEST("Regression test for >255 byte strings") {
-        char v1[257] = {0}, v2[257] = {0};
-        memset(v1, 'x', 256);
-        memset(v2, 'y', 256);
-        lp = lpNew(0);
-        lp = lpAppend(lp, (unsigned char *)v1, strlen(v1));
-        lp = lpAppend(lp, (unsigned char *)v2, strlen(v2));
-
-        /* Pop values again and compare their value. */
-        p = lpFirst(lp);
-        vstr = lpGet(p, &vlen, NULL);
-        assert(strncmp(v1, (char *)vstr, vlen) == 0);
-        p = lpSeek(lp, 1);
-        vstr = lpGet(p, &vlen, NULL);
-        assert(strncmp(v2, (char *)vstr, vlen) == 0);
-        lpFree(lp);
-    }
-
-    TEST("Create long list and check indices") {
-        lp = lpNew(0);
-        char buf[32];
-        int i, len;
-        for (i = 0; i < 1000; i++) {
-            len = snprintf(buf, sizeof(buf), "%d", i);
-            lp = lpAppend(lp, (unsigned char *)buf, len);
-        }
-        for (i = 0; i < 1000; i++) {
-            p = lpSeek(lp, i);
-            vstr = lpGet(p, &vlen, NULL);
-            assert(i == vlen);
-
-            p = lpSeek(lp, -i - 1);
-            vstr = lpGet(p, &vlen, NULL);
-            assert(999 - i == vlen);
-        }
-        lpFree(lp);
-    }
-
-    TEST("Compare strings with listpack entries") {
-        lp = createList();
-        p = lpSeek(lp, 0);
-        assert(lpCompare(p, (unsigned char *)"hello", 5));
-        assert(!lpCompare(p, (unsigned char *)"hella", 5));
-
-        p = lpSeek(lp, 3);
-        assert(lpCompare(p, (unsigned char *)"1024", 4));
-        assert(!lpCompare(p, (unsigned char *)"1025", 4));
-        lpFree(lp);
-    }
-
-    TEST("lpMerge two empty listpacks") {
-        unsigned char *lp1 = lpNew(0);
-        unsigned char *lp2 = lpNew(0);
-
-        /* Merge two empty listpacks, get empty result back. */
-        lp1 = lpMerge(&lp1, &lp2);
-        assert(lpLength(lp1) == 0);
-        zfree(lp1);
-    }
-
-    TEST("lpMerge two listpacks - first larger than second") {
-        unsigned char *lp1 = createIntList();
-        unsigned char *lp2 = createList();
-
-        size_t lp1_bytes = lpBytes(lp1);
-        size_t lp2_bytes = lpBytes(lp2);
-        unsigned long lp1_len = lpLength(lp1);
-        unsigned long lp2_len = lpLength(lp2);
-
-        unsigned char *lp3 = lpMerge(&lp1, &lp2);
-        assert(lp3 == lp1);
-        assert(lp2 == NULL);
-        assert(lpLength(lp3) == (lp1_len + lp2_len));
-        assert(lpBytes(lp3) == (lp1_bytes + lp2_bytes - LP_HDR_SIZE - 1));
-        verifyEntry(lpSeek(lp3, 0), (unsigned char *)"4294967296", 10);
-        verifyEntry(lpSeek(lp3, 5), (unsigned char *)"much much longer non integer", 28);
-        verifyEntry(lpSeek(lp3, 6), (unsigned char *)"hello", 5);
-        verifyEntry(lpSeek(lp3, -1), (unsigned char *)"1024", 4);
-        zfree(lp3);
-    }
-
-    TEST("lpMerge two listpacks - second larger than first") {
-        unsigned char *lp1 = createList();
-        unsigned char *lp2 = createIntList();
-
-        size_t lp1_bytes = lpBytes(lp1);
-        size_t lp2_bytes = lpBytes(lp2);
-        unsigned long lp1_len = lpLength(lp1);
-        unsigned long lp2_len = lpLength(lp2);
-
-        unsigned char *lp3 = lpMerge(&lp1, &lp2);
-        assert(lp3 == lp2);
-        assert(lp1 == NULL);
-        assert(lpLength(lp3) == (lp1_len + lp2_len));
-        assert(lpBytes(lp3) == (lp1_bytes + lp2_bytes - LP_HDR_SIZE - 1));
-        verifyEntry(lpSeek(lp3, 0), (unsigned char *)"hello", 5);
-        verifyEntry(lpSeek(lp3, 3), (unsigned char *)"1024", 4);
-        verifyEntry(lpSeek(lp3, 4), (unsigned char *)"4294967296", 10);
-        verifyEntry(lpSeek(lp3, -1), (unsigned char *)"much much longer non integer", 28);
-        zfree(lp3);
-    }
-
-    TEST("lpNextRandom normal usage") {
-        /* Create some data */
-        unsigned char *lp = lpNew(0);
-        unsigned char buf[100] = "asdf";
-        unsigned int size = 100;
-        for (size_t i = 0; i < size; i++) {
-            lp = lpAppend(lp, buf, i);
-        }
-        assert(lpLength(lp) == size);
-
-        /* Pick a subset of the elements of every possible subset size */
-        for (unsigned int count = 0; count <= size; count++) {
-            unsigned int remaining = count;
-            unsigned char *p = lpFirst(lp);
-            unsigned char *prev = NULL;
-            unsigned index = 0;
-            while (remaining > 0) {
-                assert(p != NULL);
-                p = lpNextRandom(lp, p, &index, remaining--, 0);
-                assert(p != NULL);
-                assert(p != prev);
-                prev = p;
-                p = lpNext(lp, p);
-                index++;
-            }
-        }
-        lpFree(lp);
-    }
-
-    TEST("lpNextRandom corner cases") {
-        unsigned char *lp = lpNew(0);
-        unsigned i = 0;
-
-        /* Pick from empty listpack returns NULL. */
-        assert(lpNextRandom(lp, NULL, &i, 2, 0) == NULL);
-
-        /* Add some elements and find their pointers within the listpack. */
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"def", 3);
-        lp = lpAppend(lp, (unsigned char *)"ghi", 3);
-        assert(lpLength(lp) == 3);
-        unsigned char *p0 = lpFirst(lp);
-        unsigned char *p1 = lpNext(lp, p0);
-        unsigned char *p2 = lpNext(lp, p1);
-        assert(lpNext(lp, p2) == NULL);
-
-        /* Pick zero elements returns NULL. */
-        i = 0;
-        assert(lpNextRandom(lp, lpFirst(lp), &i, 0, 0) == NULL);
-
-        /* Pick all returns all. */
-        i = 0;
-        assert(lpNextRandom(lp, p0, &i, 3, 0) == p0 && i == 0);
-        i = 1;
-        assert(lpNextRandom(lp, p1, &i, 2, 0) == p1 && i == 1);
-        i = 2;
-        assert(lpNextRandom(lp, p2, &i, 1, 0) == p2 && i == 2);
-
-        /* Pick more than one when there's only one left returns the last one. */
-        i = 2;
-        assert(lpNextRandom(lp, p2, &i, 42, 0) == p2 && i == 2);
-
-        /* Pick all even elements returns p0 and p2. */
-        i = 0;
-        assert(lpNextRandom(lp, p0, &i, 10, 1) == p0 && i == 0);
-        i = 1;
-        assert(lpNextRandom(lp, p1, &i, 10, 1) == p2 && i == 2);
-
-        /* Don't crash even for bad index. */
-        for (int j = 0; j < 100; j++) {
-            unsigned char *p;
-            switch (j % 4) {
-            case 0: p = p0; break;
-            case 1: p = p1; break;
-            case 2: p = p2; break;
-            case 3: p = NULL; break;
-            }
-            i = j % 7;
-            unsigned int remaining = j % 5;
-            p = lpNextRandom(lp, p, &i, remaining, 0);
-            assert(p == p0 || p == p1 || p == p2 || p == NULL);
-        }
-        lpFree(lp);
-    }
-
-    TEST("Random pair with one element") {
-        listpackEntry key, val;
-        unsigned char *lp = lpNew(0);
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"123", 3);
-        lpRandomPair(lp, 1, &key, &val);
-        assert(memcmp(key.sval, "abc", key.slen) == 0);
-        assert(val.lval == 123);
-        lpFree(lp);
-    }
-
-    TEST("Random pair with many elements") {
-        listpackEntry key, val;
-        unsigned char *lp = lpNew(0);
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"123", 3);
-        lp = lpAppend(lp, (unsigned char *)"456", 3);
-        lp = lpAppend(lp, (unsigned char *)"def", 3);
-        lpRandomPair(lp, 2, &key, &val);
-        if (key.sval) {
-            assert(!memcmp(key.sval, "abc", key.slen));
-            assert(key.slen == 3);
-            assert(val.lval == 123);
-        }
-        if (!key.sval) {
-            assert(key.lval == 456);
-            assert(!memcmp(val.sval, "def", val.slen));
-        }
-        lpFree(lp);
-    }
-
-    TEST("Random pairs with one element") {
-        int count = 5;
-        unsigned char *lp = lpNew(0);
-        listpackEntry *keys = zmalloc(sizeof(listpackEntry) * count);
-        listpackEntry *vals = zmalloc(sizeof(listpackEntry) * count);
-
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"123", 3);
-        lpRandomPairs(lp, count, keys, vals);
-        assert(memcmp(keys[4].sval, "abc", keys[4].slen) == 0);
-        assert(vals[4].lval == 123);
-        zfree(keys);
-        zfree(vals);
-        lpFree(lp);
-    }
-
-    TEST("Random pairs with many elements") {
-        int count = 5;
-        lp = lpNew(0);
-        listpackEntry *keys = zmalloc(sizeof(listpackEntry) * count);
-        listpackEntry *vals = zmalloc(sizeof(listpackEntry) * count);
-
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"123", 3);
-        lp = lpAppend(lp, (unsigned char *)"456", 3);
-        lp = lpAppend(lp, (unsigned char *)"def", 3);
-        lpRandomPairs(lp, count, keys, vals);
-        for (int i = 0; i < count; i++) {
-            if (keys[i].sval) {
-                assert(!memcmp(keys[i].sval, "abc", keys[i].slen));
-                assert(keys[i].slen == 3);
-                assert(vals[i].lval == 123);
-            }
-            if (!keys[i].sval) {
-                assert(keys[i].lval == 456);
-                assert(!memcmp(vals[i].sval, "def", vals[i].slen));
-            }
-        }
-        zfree(keys);
-        zfree(vals);
-        lpFree(lp);
-    }
-
-    TEST("Random pairs unique with one element") {
-        unsigned picked;
-        int count = 5;
-        lp = lpNew(0);
-        listpackEntry *keys = zmalloc(sizeof(listpackEntry) * count);
-        listpackEntry *vals = zmalloc(sizeof(listpackEntry) * count);
-
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"123", 3);
-        picked = lpRandomPairsUnique(lp, count, keys, vals);
-        assert(picked == 1);
-        assert(memcmp(keys[0].sval, "abc", keys[0].slen) == 0);
-        assert(vals[0].lval == 123);
-        zfree(keys);
-        zfree(vals);
-        lpFree(lp);
-    }
-
-    TEST("Random pairs unique with many elements") {
-        unsigned picked;
-        int count = 5;
-        lp = lpNew(0);
-        listpackEntry *keys = zmalloc(sizeof(listpackEntry) * count);
-        listpackEntry *vals = zmalloc(sizeof(listpackEntry) * count);
-
-        lp = lpAppend(lp, (unsigned char *)"abc", 3);
-        lp = lpAppend(lp, (unsigned char *)"123", 3);
-        lp = lpAppend(lp, (unsigned char *)"456", 3);
-        lp = lpAppend(lp, (unsigned char *)"def", 3);
-        picked = lpRandomPairsUnique(lp, count, keys, vals);
-        assert(picked == 2);
-        for (int i = 0; i < 2; i++) {
-            if (keys[i].sval) {
-                assert(!memcmp(keys[i].sval, "abc", keys[i].slen));
-                assert(keys[i].slen == 3);
-                assert(vals[i].lval == 123);
-            }
-            if (!keys[i].sval) {
-                assert(keys[i].lval == 456);
-                assert(!memcmp(vals[i].sval, "def", vals[i].slen));
-            }
-        }
-        zfree(keys);
-        zfree(vals);
-        lpFree(lp);
-    }
-
-    TEST("push various encodings") {
-        lp = lpNew(0);
-
-        /* Push integer encode element using lpAppend */
-        lp = lpAppend(lp, (unsigned char *)"127", 3);
-        assert(LP_ENCODING_IS_7BIT_UINT(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)"4095", 4);
-        assert(LP_ENCODING_IS_13BIT_INT(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)"32767", 5);
-        assert(LP_ENCODING_IS_16BIT_INT(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)"8388607", 7);
-        assert(LP_ENCODING_IS_24BIT_INT(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)"2147483647", 10);
-        assert(LP_ENCODING_IS_32BIT_INT(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)"9223372036854775807", 19);
-        assert(LP_ENCODING_IS_64BIT_INT(lpLast(lp)[0]));
-
-        /* Push integer encode element using lpAppendInteger */
-        lp = lpAppendInteger(lp, 127);
-        assert(LP_ENCODING_IS_7BIT_UINT(lpLast(lp)[0]));
-        verifyEntry(lpLast(lp), (unsigned char *)"127", 3);
-        lp = lpAppendInteger(lp, 4095);
-        verifyEntry(lpLast(lp), (unsigned char *)"4095", 4);
-        assert(LP_ENCODING_IS_13BIT_INT(lpLast(lp)[0]));
-        lp = lpAppendInteger(lp, 32767);
-        verifyEntry(lpLast(lp), (unsigned char *)"32767", 5);
-        assert(LP_ENCODING_IS_16BIT_INT(lpLast(lp)[0]));
-        lp = lpAppendInteger(lp, 8388607);
-        verifyEntry(lpLast(lp), (unsigned char *)"8388607", 7);
-        assert(LP_ENCODING_IS_24BIT_INT(lpLast(lp)[0]));
-        lp = lpAppendInteger(lp, 2147483647);
-        verifyEntry(lpLast(lp), (unsigned char *)"2147483647", 10);
-        assert(LP_ENCODING_IS_32BIT_INT(lpLast(lp)[0]));
-        lp = lpAppendInteger(lp, 9223372036854775807);
-        verifyEntry(lpLast(lp), (unsigned char *)"9223372036854775807", 19);
-        assert(LP_ENCODING_IS_64BIT_INT(lpLast(lp)[0]));
-
-        /* string encode */
-        unsigned char *str = zmalloc(65535);
-        memset(str, 0, 65535);
-        lp = lpAppend(lp, (unsigned char *)str, 63);
-        assert(LP_ENCODING_IS_6BIT_STR(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)str, 4095);
-        assert(LP_ENCODING_IS_12BIT_STR(lpLast(lp)[0]));
-        lp = lpAppend(lp, (unsigned char *)str, 65535);
-        assert(LP_ENCODING_IS_32BIT_STR(lpLast(lp)[0]));
-        zfree(str);
-        lpFree(lp);
-    }
-
-    TEST("Test lpFind") {
-        lp = createList();
-        assert(lpFind(lp, lpFirst(lp), (unsigned char *)"abc", 3, 0) == NULL);
-        verifyEntry(lpFind(lp, lpFirst(lp), (unsigned char *)"hello", 5, 0), (unsigned char *)"hello", 5);
-        verifyEntry(lpFind(lp, lpFirst(lp), (unsigned char *)"1024", 4, 0), (unsigned char *)"1024", 4);
-        lpFree(lp);
-    }
-
-    TEST("Test lpValidateIntegrity") {
-        lp = createList();
-        long count = 0;
-        assert(lpValidateIntegrity(lp, lpBytes(lp), 1, lpValidation, &count) == 1);
-        lpFree(lp);
-    }
-
-    TEST("Test number of elements exceeds LP_HDR_NUMELE_UNKNOWN") {
-        lp = lpNew(0);
-        for (int i = 0; i < LP_HDR_NUMELE_UNKNOWN + 1; i++) lp = lpAppend(lp, (unsigned char *)"1", 1);
-
-        assert(lpGetNumElements(lp) == LP_HDR_NUMELE_UNKNOWN);
-        assert(lpLength(lp) == LP_HDR_NUMELE_UNKNOWN + 1);
-
-        lp = lpDeleteRange(lp, -2, 2);
-        assert(lpGetNumElements(lp) == LP_HDR_NUMELE_UNKNOWN);
-        assert(lpLength(lp) == LP_HDR_NUMELE_UNKNOWN - 1);
-        assert(lpGetNumElements(lp) == LP_HDR_NUMELE_UNKNOWN - 1); /* update length after lpLength */
-        lpFree(lp);
-    }
-
-    TEST("Stress with random payloads of different encoding") {
-        unsigned long long start = usec();
-        int i, j, len, where;
-        unsigned char *p;
-        char buf[1024];
-        int buflen;
-        list *ref;
-        listNode *refnode;
-
-        int iteration = accurate ? 20000 : 20;
-        for (i = 0; i < iteration; i++) {
-            lp = lpNew(0);
-            ref = listCreate();
-            listSetFreeMethod(ref, (void (*)(void *))sdsfree);
-            len = rand() % 256;
-
-            /* Create lists */
-            for (j = 0; j < len; j++) {
-                where = (rand() & 1) ? 0 : 1;
-                if (rand() % 2) {
-                    buflen = randstring(buf, 1, sizeof(buf) - 1);
-                } else {
-                    switch (rand() % 3) {
-                    case 0: buflen = snprintf(buf, sizeof(buf), "%lld", (0LL + rand()) >> 20); break;
-                    case 1: buflen = snprintf(buf, sizeof(buf), "%lld", (0LL + rand())); break;
-                    case 2: buflen = snprintf(buf, sizeof(buf), "%lld", (0LL + rand()) << 20); break;
-                    default: assert(NULL);
-                    }
-                }
-
-                /* Add to listpack */
-                if (where == 0) {
-                    lp = lpPrepend(lp, (unsigned char *)buf, buflen);
-                } else {
-                    lp = lpAppend(lp, (unsigned char *)buf, buflen);
-                }
-
-                /* Add to reference list */
-                if (where == 0) {
-                    listAddNodeHead(ref, sdsnewlen(buf, buflen));
-                } else if (where == 1) {
-                    listAddNodeTail(ref, sdsnewlen(buf, buflen));
-                } else {
-                    assert(NULL);
-                }
-            }
-
-            assert(listLength(ref) == lpLength(lp));
-            for (j = 0; j < len; j++) {
-                /* Naive way to get elements, but similar to the stresser
-                 * executed from the Tcl test suite. */
-                p = lpSeek(lp, j);
-                refnode = listIndex(ref, j);
-
-                vstr = lpGet(p, &vlen, intbuf);
-                assert(memcmp(vstr, listNodeValue(refnode), vlen) == 0);
-            }
-            lpFree(lp);
-            listRelease(ref);
-        }
-        printf("Done. usec=%lld\n\n", usec() - start);
-    }
-
-    TEST("Stress with variable listpack size") {
-        unsigned long long start = usec();
-        int maxsize = accurate ? 16384 : 16;
-        stress(0, 100000, maxsize, 256);
-        stress(1, 100000, maxsize, 256);
-        printf("Done. usec=%lld\n\n", usec() - start);
-    }
-
-    /* Benchmarks */
-    {
-        int iteration = accurate ? 100000 : 100;
-        lp = lpNew(0);
-        TEST("Benchmark lpAppend") {
-            unsigned long long start = usec();
-            for (int i = 0; i < iteration; i++) {
-                char buf[4096] = "asdf";
-                lp = lpAppend(lp, (unsigned char *)buf, 4);
-                lp = lpAppend(lp, (unsigned char *)buf, 40);
-                lp = lpAppend(lp, (unsigned char *)buf, 400);
-                lp = lpAppend(lp, (unsigned char *)buf, 4000);
-                lp = lpAppend(lp, (unsigned char *)"1", 1);
-                lp = lpAppend(lp, (unsigned char *)"10", 2);
-                lp = lpAppend(lp, (unsigned char *)"100", 3);
-                lp = lpAppend(lp, (unsigned char *)"1000", 4);
-                lp = lpAppend(lp, (unsigned char *)"10000", 5);
-                lp = lpAppend(lp, (unsigned char *)"100000", 6);
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        TEST("Benchmark lpFind string") {
-            unsigned long long start = usec();
-            for (int i = 0; i < 2000; i++) {
-                unsigned char *fptr = lpFirst(lp);
-                fptr = lpFind(lp, fptr, (unsigned char *)"nothing", 7, 1);
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        TEST("Benchmark lpFind number") {
-            unsigned long long start = usec();
-            for (int i = 0; i < 2000; i++) {
-                unsigned char *fptr = lpFirst(lp);
-                fptr = lpFind(lp, fptr, (unsigned char *)"99999", 5, 1);
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        TEST("Benchmark lpSeek") {
-            unsigned long long start = usec();
-            for (int i = 0; i < 2000; i++) {
-                lpSeek(lp, 99999);
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        TEST("Benchmark lpValidateIntegrity") {
-            unsigned long long start = usec();
-            for (int i = 0; i < 2000; i++) {
-                lpValidateIntegrity(lp, lpBytes(lp), 1, NULL, NULL);
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        TEST("Benchmark lpCompare with string") {
-            unsigned long long start = usec();
-            for (int i = 0; i < 2000; i++) {
-                unsigned char *eptr = lpSeek(lp, 0);
-                while (eptr != NULL) {
-                    lpCompare(eptr, (unsigned char *)"nothing", 7);
-                    eptr = lpNext(lp, eptr);
-                }
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        TEST("Benchmark lpCompare with number") {
-            unsigned long long start = usec();
-            for (int i = 0; i < 2000; i++) {
-                unsigned char *eptr = lpSeek(lp, 0);
-                while (eptr != NULL) {
-                    lpCompare(lp, (unsigned char *)"99999", 5);
-                    eptr = lpNext(lp, eptr);
-                }
-            }
-            printf("Done. usec=%lld\n", usec() - start);
-        }
-
-        lpFree(lp);
-    }
-
-    return 0;
-}
-
-#endif
