@@ -12,6 +12,11 @@ CONFIG=$(
   # Snapshot at least once a minute while data changes. Replaces the built-in
   # 3600 1 300 100 60 10000 (valkey.conf has no active save line).
   echo 'save 60 1'
+  # Load RDB files written by older builds of this block (RDB format 12, from
+  # the previous :stable that was built off upstream unstable). The default
+  # strict check refuses them and the instance crash-loops after an upgrade.
+  # The line comes after valkey.conf, so it overrides its active strict line.
+  echo 'rdb-version-check relaxed'
   if [ -n "$PASSWORD" ]; then
     ESC=$(printf '%s' "$PASSWORD" | od -An -v -tx1 | tr -d ' \n' | sed 's/../\\x&/g')
     printf 'requirepass "%s"\n' "$ESC"
